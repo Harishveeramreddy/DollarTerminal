@@ -24,6 +24,22 @@ uvicorn backend.main:app \
     --forwarded-allow-ips='*' &
 backend_pid=$!
 
+# Nginx is the public port. Wait until the API is accepting connections so
+# Render's first /health probe is not proxied into a closed port.
+for _ in $(seq 1 180); do
+    if ! kill -0 "$backend_pid" 2>/dev/null; then
+        echo "backend exited before listening on ${BACKEND_HOST}:${BACKEND_PORT}" >&2
+        exit 1
+    fi
+    if (echo >/dev/tcp/"${BACKEND_HOST}"/"${BACKEND_PORT}") 2>/dev/null; then
+        break
+    fi
+    sleep 0.25
+else
+    echo "backend did not listen on ${BACKEND_HOST}:${BACKEND_PORT}" >&2
+    exit 1
+fi
+
 nginx -c /tmp/nginx.conf -g 'daemon off;' &
 nginx_pid=$!
 
