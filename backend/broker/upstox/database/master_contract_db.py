@@ -20,7 +20,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 logger = logging.getLogger(__name__)
 
 TMP_DIR = Path(__file__).resolve().parents[4] / "tmp"
-TMP_DIR.mkdir(exist_ok=True)
 
 
 def _build_isolated_engine_and_session():
@@ -254,6 +253,7 @@ def _cleanup_temp(gz_path: str, json_path: str):
 
 def master_contract_download() -> dict:
     """Download and process Upstox master contracts into the symtoken table."""
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     url = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
     gz_path = str(TMP_DIR / "temp_upstox.json.gz")
     json_path = str(TMP_DIR / "upstox.json")

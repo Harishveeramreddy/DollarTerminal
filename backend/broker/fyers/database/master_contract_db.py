@@ -23,7 +23,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 logger = logging.getLogger(__name__)
 
 TMP_DIR = Path(__file__).resolve().parents[4] / "tmp"
-TMP_DIR.mkdir(exist_ok=True)
 
 
 # Fyers per-segment master files.
@@ -374,6 +373,7 @@ def master_contract_download(auth_token: str | None = None) -> dict:
     """
     downloaded: list[Path] = []
     try:
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
         downloaded = _download_files(TMP_DIR)
         if not downloaded:
             return {"status": "error", "message": "No Fyers master files were downloaded"}

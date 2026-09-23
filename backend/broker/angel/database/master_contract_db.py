@@ -22,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 logger = logging.getLogger(__name__)
 
 TMP_DIR = Path(__file__).resolve().parents[4] / "tmp"
-TMP_DIR.mkdir(exist_ok=True)
 
 ANGEL_MASTER_URL = (
     "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
@@ -241,6 +240,7 @@ def master_contract_download(auth_token: str | None = None) -> dict:
     ``auth_token`` is accepted for signature parity but Angel's master file
     is publicly hosted; no auth needed.
     """
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     json_path = str(TMP_DIR / "angel.json")
 
     try:
