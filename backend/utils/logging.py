@@ -339,6 +339,31 @@ class _AccessLogPathFilter(logging.Filter):
         return True
 
 
+class _WebSocketProbeFilter(logging.Filter):
+    """Drop handshake failures from HTTP probes that are not WebSocket upgrades.
+
+    The websockets library accepts only GET. Render and other scanners send
+    HEAD (or a non-HTTP byte stream) to the market-data port and the library
+    logs each rejection at ERROR, with a full traceback.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            parts = [record.getMessage()]
+            if record.exc_info and record.exc_info[1] is not None:
+                exc = record.exc_info[1]
+                parts.append(str(exc))
+                cause = getattr(exc, "__cause__", None)
+                if cause is not None:
+                    parts.append(str(cause))
+            blob = " ".join(parts)
+            if "got HEAD" in blob or "did not receive a valid HTTP request" in blob:
+                return False
+        except Exception:
+            pass
+        return True
+
+
 # ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
@@ -487,8 +512,12 @@ def _suppress_third_party_noise(app_level: int) -> None:
         lg.propagate = True
 
     # The health-probe filter is cheap enough to always apply to our
-    # access logger.
+    # access logger. The websocket filter drops HEAD/non-HTTP probes that
+    # the market-data server cannot accept.
     logging.getLogger("openbull.access").addFilter(_AccessLogPathFilter())
+    ws_probe_filter = _WebSocketProbeFilter()
+    for ws_logger_name in ("websockets", "websockets.server"):
+        logging.getLogger(ws_logger_name).addFilter(ws_probe_filter)
 
 
 def get_logger(name: str) -> logging.Logger:
