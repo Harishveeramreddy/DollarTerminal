@@ -239,6 +239,8 @@ def _start_master_contract_download(broker_name: str, auth_token: str):
             set_downloading(broker_name)
             result = download_master_contracts(broker_name, auth_token=auth_token)
             logger.info("Master contract download result for %s: %s", broker_name, result)
+            if result.get("status") == "running":
+                return
             if result.get("status") == "success":
                 set_success(broker_name, result.get("count", 0))
                 # Reload symbol cache after successful download

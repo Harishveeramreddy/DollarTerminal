@@ -112,12 +112,18 @@ async def lifespan(app: FastAPI):
     plugins = load_all_plugins()
     logger.info("Loaded %d broker plugins: %s", len(plugins), list(plugins.keys()))
 
-    # Load symbol cache if symtoken table has data
+    # Load symbol cache if symtoken table has data. If a previous download
+    # was killed mid-flight, start another one without waiting for a new login.
     try:
         from backend.broker.upstox.mapping.order_data import _load_symbol_cache
         await _load_symbol_cache()
     except Exception as e:
         logger.info("Symbol cache not loaded (will load after master contract download): %s", e)
+
+    from threading import Thread
+    from backend.services.symbol_service import resume_master_contract_if_empty
+
+    Thread(target=resume_master_contract_if_empty, daemon=True).start()
 
     # Start WebSocket proxy server in background
     from backend.websocket_proxy.server import start_ws_proxy, shutdown_ws_proxy
