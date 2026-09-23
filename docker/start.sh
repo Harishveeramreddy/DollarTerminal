@@ -26,16 +26,19 @@ backend_pid=$!
 
 # Nginx is the public port. Wait until the API is accepting connections so
 # Render's first /health probe is not proxied into a closed port.
+ready=0
 for _ in $(seq 1 180); do
     if ! kill -0 "$backend_pid" 2>/dev/null; then
         echo "backend exited before listening on ${BACKEND_HOST}:${BACKEND_PORT}" >&2
         exit 1
     fi
     if (echo >/dev/tcp/"${BACKEND_HOST}"/"${BACKEND_PORT}") 2>/dev/null; then
+        ready=1
         break
     fi
     sleep 0.25
-else
+done
+if [[ "$ready" -ne 1 ]]; then
     echo "backend did not listen on ${BACKEND_HOST}:${BACKEND_PORT}" >&2
     exit 1
 fi
