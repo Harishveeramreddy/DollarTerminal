@@ -13,8 +13,8 @@ Design
 ------
 - In-memory cache per symbol is authoritative (sub-millisecond reads).
 - Redis mirrors the per-symbol snapshot with a short TTL so any worker can read
-  the current LTP without talking to the broker. Writes are fire-and-forget
-  async tasks — the tick hot path is never awaited on Redis.
+  the current LTP without talking to the broker. Dirty symbols are flushed on
+  one connection a few times a second — the tick hot path is never awaited.
 - Priority subscribers (CRITICAL / HIGH / NORMAL / LOW) are in-process
   callbacks dispatched synchronously in priority order. Trade-management
   (CRITICAL) sees every tick before dashboards (LOW).
@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
 
-from backend.utils.redis_client import cache_set_json
+from backend.utils.redis_client import cache_mset_json
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,7 @@ MAX_DATA_GAP_SECONDS = 30      # feed considered stale after this gap
 MAX_DATA_AGE_SECONDS = 60      # per-tick timestamp staleness warning
 MAX_PRICE_CHANGE_PERCENT = 20  # circuit-breaker sanity check
 REDIS_CACHE_TTL = 60           # per-symbol snapshot TTL in Redis
+REDIS_MIRROR_INTERVAL = 0.25   # coalesce ticks onto one pipeline flush
 HEALTH_CHECK_INTERVAL = 5
 
 
@@ -208,6 +209,8 @@ class MarketDataCache:
 
         # Allow disabling Redis mirror for tests without a broker
         self._redis_enabled = True
+        self._redis_dirty: set[str] = set()
+        self._redis_flush_scheduled = False
 
         # Background health check (daemon). Flips status -> STALE when the feed
         # goes quiet.
@@ -289,9 +292,9 @@ class MarketDataCache:
                     self._trade_paused = False
                     self._pause_reason = ""
 
-            # Mirror to Redis (fire-and-forget). Guarded in case no loop is running.
+            # Queue the latest snapshot. A single flusher writes dirty symbols.
             if self._redis_enabled:
-                self._mirror_to_redis(key, entry)
+                self._mirror_to_redis(key)
 
             self._broadcast(key, mode, data)
             return True
@@ -499,17 +502,51 @@ class MarketDataCache:
                         "Subscriber %s raised: %s", sub.get("name", "?"), e
                     )
 
-    def _mirror_to_redis(self, key: str, entry: dict[str, Any]) -> None:
-        """Fire-and-forget Redis write. Safe from any thread."""
+    def _mirror_to_redis(self, key: str) -> None:
+        """Mark a symbol dirty. One task flushes the latest snapshots."""
+        schedule = False
+        with self._lock:
+            self._redis_dirty.add(key)
+            if not self._redis_flush_scheduled:
+                self._redis_flush_scheduled = True
+                schedule = True
+        if not schedule:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return  # no loop on this thread — skip mirror
-        loop.call_soon_threadsafe(
-            lambda: asyncio.create_task(
-                cache_set_json(f"md:{key}", entry, REDIS_CACHE_TTL)
-            )
-        )
+            # Off the event loop: keep the dirty key, clear the flag so the
+            # next on-loop tick can start the flusher.
+            with self._lock:
+                self._redis_flush_scheduled = False
+            return
+        loop.call_soon_threadsafe(self._kick_redis_flush)
+
+    def _kick_redis_flush(self) -> None:
+        asyncio.create_task(self._flush_redis(), name="md-redis-flush")
+
+    async def _flush_redis(self) -> None:
+        try:
+            await asyncio.sleep(REDIS_MIRROR_INTERVAL)
+            with self._lock:
+                keys = list(self._redis_dirty)
+                self._redis_dirty.clear()
+                snapshots = {
+                    f"md:{k}": dict(self._cache[k])
+                    for k in keys
+                    if k in self._cache
+                }
+            if snapshots:
+                await cache_mset_json(snapshots, REDIS_CACHE_TTL)
+        except Exception:
+            logger.exception("Redis market-data flush failed")
+        finally:
+            with self._lock:
+                again = bool(self._redis_dirty)
+                if not again:
+                    self._redis_flush_scheduled = False
+            if again:
+                self._kick_redis_flush()
 
     def _health_loop(self) -> None:
         while not self._health_stop.wait(HEALTH_CHECK_INTERVAL):

@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 
 KEY_PREFIX = "openbull:"
 
+# redis-py's default pool is effectively unlimited: each in-flight command
+# opens a new TCP client. A tick burst then hits the server cap
+# ("max number of clients reached") and every later SET fails. Render Key
+# Value free allows 50 clients; leave room for SlowAPI's separate pool.
+MAX_CONNECTIONS = 16
+
 _client: redis.Redis | None = None
 
 
@@ -31,6 +37,7 @@ def get_redis() -> redis.Redis:
             encoding="utf-8",
             decode_responses=True,
             socket_connect_timeout=2,
+            max_connections=MAX_CONNECTIONS,
             # Master-contract hashes are ~90k fields; a 2s timeout made
             # HGETALL fail and left the in-memory symbol cache empty.
             socket_timeout=30,
@@ -76,6 +83,30 @@ async def cache_set_json(key: str, value: Any, ttl_seconds: int) -> bool:
         return True
     except Exception as e:
         logger.warning("Redis SET failed for %s: %s", key, e)
+        return False
+
+
+async def cache_mset_json(items: dict[str, Any], ttl_seconds: int, chunk: int = 200) -> bool:
+    """SET many JSON values on one pooled connection. Empty input is a no-op."""
+    if not items:
+        return True
+    try:
+        client = get_redis()
+        pairs = list(items.items())
+        for i in range(0, len(pairs), chunk):
+            slice_ = pairs[i : i + chunk]
+            async with client.pipeline(transaction=False) as pipe:
+                for key, value in slice_:
+                    payload = json.dumps(value)
+                    full_key = _k(key)
+                    if ttl_seconds and ttl_seconds > 0:
+                        pipe.set(full_key, payload, ex=ttl_seconds)
+                    else:
+                        pipe.set(full_key, payload)
+                await pipe.execute()
+        return True
+    except Exception as e:
+        logger.warning("Redis bulk SET failed (%d keys): %s", len(items), e)
         return False
 
 
