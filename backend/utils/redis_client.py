@@ -18,10 +18,6 @@ logger = logging.getLogger(__name__)
 
 KEY_PREFIX = "openbull:"
 
-# Render Key Value free allows 50 clients total. SlowAPI opens its own pool,
-# so this process must stay well under that ceiling.
-_MAX_CONNECTIONS = 16
-
 _client: redis.Redis | None = None
 
 
@@ -38,7 +34,6 @@ def get_redis() -> redis.Redis:
             # Master-contract hashes are ~90k fields; a 2s timeout made
             # HGETALL fail and left the in-memory symbol cache empty.
             socket_timeout=30,
-            max_connections=_MAX_CONNECTIONS,
         )
         logger.info("Redis client initialized at %s", settings.redis_url)
     return _client
@@ -81,27 +76,6 @@ async def cache_set_json(key: str, value: Any, ttl_seconds: int) -> bool:
         return True
     except Exception as e:
         logger.warning("Redis SET failed for %s: %s", key, e)
-        return False
-
-
-async def cache_mset_json(entries: dict[str, Any], ttl_seconds: int) -> bool:
-    """SET many JSON values on one connection. Pass ttl_seconds<=0 for persistent keys."""
-    if not entries:
-        return True
-    try:
-        client = get_redis()
-        async with client.pipeline(transaction=False) as pipe:
-            for key, value in entries.items():
-                payload = json.dumps(value)
-                full_key = _k(key)
-                if ttl_seconds and ttl_seconds > 0:
-                    pipe.set(full_key, payload, ex=ttl_seconds)
-                else:
-                    pipe.set(full_key, payload)
-            await pipe.execute()
-        return True
-    except Exception as e:
-        logger.warning("Redis pipeline SET failed for %d keys: %s", len(entries), e)
         return False
 
 

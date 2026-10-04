@@ -13,8 +13,8 @@ Design
 ------
 - In-memory cache per symbol is authoritative (sub-millisecond reads).
 - Redis mirrors the per-symbol snapshot with a short TTL so any worker can read
-  the current LTP without talking to the broker. Ticks only keep the latest
-  snapshot; one flusher writes them on a single connection.
+  the current LTP without talking to the broker. Writes are fire-and-forget
+  async tasks — the tick hot path is never awaited on Redis.
 - Priority subscribers (CRITICAL / HIGH / NORMAL / LOW) are in-process
   callbacks dispatched synchronously in priority order. Trade-management
   (CRITICAL) sees every tick before dashboards (LOW).
@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
 
-from backend.utils.redis_client import cache_mset_json
+from backend.utils.redis_client import cache_set_json
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,6 @@ MAX_DATA_GAP_SECONDS = 30      # feed considered stale after this gap
 MAX_DATA_AGE_SECONDS = 60      # per-tick timestamp staleness warning
 MAX_PRICE_CHANGE_PERCENT = 20  # circuit-breaker sanity check
 REDIS_CACHE_TTL = 60           # per-symbol snapshot TTL in Redis
-REDIS_FLUSH_INTERVAL = 0.25    # coalesce ticks; only the latest snapshot is written
 HEALTH_CHECK_INTERVAL = 5
 
 
@@ -209,9 +208,6 @@ class MarketDataCache:
 
         # Allow disabling Redis mirror for tests without a broker
         self._redis_enabled = True
-        self._redis_pending: dict[str, dict[str, Any]] = {}
-        self._redis_pending_lock = threading.Lock()
-        self._redis_flush_task: asyncio.Task | None = None
 
         # Background health check (daemon). Flips status -> STALE when the feed
         # goes quiet.
@@ -293,7 +289,7 @@ class MarketDataCache:
                     self._trade_paused = False
                     self._pause_reason = ""
 
-            # Mirror the latest snapshot. Guarded when no loop is running.
+            # Mirror to Redis (fire-and-forget). Guarded in case no loop is running.
             if self._redis_enabled:
                 self._mirror_to_redis(key, entry)
 
@@ -504,38 +500,16 @@ class MarketDataCache:
                     )
 
     def _mirror_to_redis(self, key: str, entry: dict[str, Any]) -> None:
-        """Keep the latest snapshot. One flusher writes the batch."""
-        with self._redis_pending_lock:
-            # Shallow copy: the live cache entry is mutated on the next tick.
-            self._redis_pending[key] = dict(entry)
+        """Fire-and-forget Redis write. Safe from any thread."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # no loop on this thread — skip mirror
-        loop.call_soon_threadsafe(self._ensure_redis_flusher)
-
-    def _ensure_redis_flusher(self) -> None:
-        task = self._redis_flush_task
-        if task is not None and not task.done():
-            return
-        self._redis_flush_task = asyncio.create_task(self._flush_redis_pending())
-
-    async def _flush_redis_pending(self) -> None:
-        await asyncio.sleep(REDIS_FLUSH_INTERVAL)
-        while True:
-            with self._redis_pending_lock:
-                batch = self._redis_pending
-                self._redis_pending = {}
-            if batch:
-                await cache_mset_json(
-                    {f"md:{key}": entry for key, entry in batch.items()},
-                    REDIS_CACHE_TTL,
-                )
-            with self._redis_pending_lock:
-                has_more = bool(self._redis_pending)
-            if not has_more:
-                return
-            await asyncio.sleep(REDIS_FLUSH_INTERVAL)
+        loop.call_soon_threadsafe(
+            lambda: asyncio.create_task(
+                cache_set_json(f"md:{key}", entry, REDIS_CACHE_TTL)
+            )
+        )
 
     def _health_loop(self) -> None:
         while not self._health_stop.wait(HEALTH_CHECK_INTERVAL):
