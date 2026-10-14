@@ -38,13 +38,28 @@ def _apply_symbol_cache(
     _symbol_cache = _token_to_symbol
 
 
+def _symbol_cache_complete(
+    tok2sym: dict,
+    symex2tok: dict,
+    symex2brsym: dict,
+    brsymex2sym: dict,
+) -> bool:
+    """Quote and order paths need every map, not just token → symbol.
+
+    A Redis warm that hits maxmemory can leave the ready flag set with the
+    broker-symbol or token map empty. Trusting that cache makes every option
+    quote miss, so ITM selection sees a last price of 0 and skips the entry.
+    """
+    return bool(tok2sym and symex2tok and symex2brsym and brsymex2sym)
+
+
 async def _load_symbol_cache():
     """Hydrate in-memory symbol lookup dicts.
 
     Source of truth priority:
-      1. Redis (``openbull:symtoken:*``) — avoids re-reading 122k DB rows on restart
-      2. PostgreSQL (``symtoken`` table) — fallback when Redis is cold, times out
-         on HGETALL, or returns empty hashes despite a ready sentinel
+      1. Redis (``openbull:symtoken:rows``) — avoids re-reading 122k DB rows on restart
+      2. PostgreSQL (``symtoken`` table) — fallback when Redis is cold, the
+         blob is missing or corrupt, or any lookup map is empty
     """
     from backend.utils import symtoken_cache
     from backend.utils.redis_client import close_redis
@@ -54,13 +69,16 @@ async def _load_symbol_cache():
         tok2sym, tok2symex, symex2tok, symex2brsym, brsymex2sym = (
             await symtoken_cache.load_into_memory_dicts()
         )
-        if tok2sym:
+        if _symbol_cache_complete(tok2sym, symex2tok, symex2brsym, brsymex2sym):
             _apply_symbol_cache(tok2sym, tok2symex, symex2tok, symex2brsym, brsymex2sym)
             logger.info("Symbol cache hydrated from Redis: %d entries", len(tok2sym))
             return
         logger.warning(
-            "Redis ready sentinel set but symbol hashes empty or timed out — "
-            "falling back to PostgreSQL"
+            "Redis symbol cache incomplete (tokens=%d, broker symbols=%d, "
+            "reverse=%d) — loading from PostgreSQL",
+            len(symex2tok),
+            len(symex2brsym),
+            len(brsymex2sym),
         )
         await close_redis()
 
@@ -76,11 +94,20 @@ async def _load_symbol_cache():
 
     logger.info("Symbol cache hydrated from PostgreSQL: %d entries", len(tok2sym))
 
-    if not redis_ready:
-        try:
-            await symtoken_cache.warm_from_db()
-        except Exception:
-            logger.exception("Failed to warm Redis after DB hydrate")
+    if not _symbol_cache_complete(tok2sym, symex2tok, symex2brsym, brsymex2sym):
+        logger.warning(
+            "PostgreSQL symbol cache is missing a lookup map "
+            "(tokens=%d, broker symbols=%d, reverse=%d)",
+            len(symex2tok),
+            len(symex2brsym),
+            len(brsymex2sym),
+        )
+        return
+
+    try:
+        await symtoken_cache.warm_from_db()
+    except Exception:
+        logger.exception("Failed to warm Redis after DB hydrate")
 
 
 def _get_symbol_from_cache(token: str) -> str | None:

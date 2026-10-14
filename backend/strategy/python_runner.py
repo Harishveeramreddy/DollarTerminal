@@ -514,7 +514,10 @@ class StrategyContext(IndicatorMixin):
             broker=self.broker,
             config=self.config,
         )
-        self._chain_cache = (now, cache_key, pick)
+        # A miss is often a cold symbol cache or a quote blip. Don't pin it
+        # for the whole TTL or the next signal on this bar skips too.
+        if pick is not None:
+            self._chain_cache = (now, cache_key, pick)
         return pick
 
     def available_cash(self) -> float:

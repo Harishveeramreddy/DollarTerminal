@@ -7,9 +7,12 @@ Runs in a background thread. Uses asyncio.run() with a dedicated async engine
 
 import asyncio
 import gzip
+import json
 import logging
 import os
 import shutil
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -19,8 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 logger = logging.getLogger(__name__)
 
-TMP_DIR = Path(__file__).resolve().parents[4] / "tmp"
-TMP_DIR.mkdir(exist_ok=True)
+# Writable on Render, where the app user cannot create directories under /app.
+TMP_DIR = Path(tempfile.gettempdir()) / "openbull"
 
 
 def _build_isolated_engine_and_session():
@@ -252,46 +255,277 @@ def _cleanup_temp(gz_path: str, json_path: str):
             logger.error("Error deleting temp file %s: %s", path, e)
 
 
+_EXCHANGE_MAP = {
+    "NSE_EQ": "NSE",
+    "NSE_FO": "NFO",
+    "NCD_FO": "CDS",
+    "NSE_INDEX": "NSE_INDEX",
+    "BSE_INDEX": "BSE_INDEX",
+    "BSE_EQ": "BSE",
+    "BSE_FO": "BFO",
+    "BCD_FO": "BCD",
+    "MCX_FO": "MCX",
+    "GLOBAL_INDEX": "GLOBAL_INDEX",
+    "GLOBAL_INDICATOR": "GLOBAL_INDICATOR",
+}
+
+_INSERT_SQL = (
+    "INSERT INTO symtoken_load (symbol, brsymbol, name, exchange, brexchange, "
+    "token, expiry, strike, lotsize, instrumenttype, tick_size) "
+    "VALUES (:symbol, :brsymbol, :name, :exchange, :brexchange, "
+    ":token, :expiry, :strike, :lotsize, :instrumenttype, :tick_size)"
+)
+
+_LOAD_TABLE_SQL = """
+CREATE TABLE symtoken_load (
+    id SERIAL PRIMARY KEY,
+    symbol VARCHAR(100) NOT NULL,
+    brsymbol VARCHAR(100) NOT NULL,
+    name VARCHAR(100),
+    exchange VARCHAR(20) NOT NULL,
+    brexchange VARCHAR(20),
+    token VARCHAR(50),
+    expiry VARCHAR(20),
+    strike DOUBLE PRECISION,
+    lotsize INTEGER,
+    instrumenttype VARCHAR(20),
+    tick_size DOUBLE PRECISION
+)
+"""
+
+
+def _iter_json_array(path: str):
+    """Yield objects from a top-level JSON array without loading the file."""
+    decoder = json.JSONDecoder()
+    with open(path, "r", encoding="utf-8") as handle:
+        buf = ""
+        started = False
+        while True:
+            chunk = handle.read(1 << 20)
+            if not chunk and not buf:
+                return
+            buf += chunk
+            if not started:
+                bracket = buf.find("[")
+                if bracket < 0:
+                    if not chunk:
+                        return
+                    buf = buf[-1:]
+                    continue
+                buf = buf[bracket + 1:]
+                started = True
+            idx = 0
+            while True:
+                while idx < len(buf) and buf[idx] in " \r\n\t,":
+                    idx += 1
+                if idx >= len(buf):
+                    buf = ""
+                    break
+                if buf[idx] == "]":
+                    return
+                try:
+                    obj, end = decoder.raw_decode(buf, idx)
+                except json.JSONDecodeError:
+                    buf = buf[idx:]
+                    if not chunk:
+                        rest = buf.strip()
+                        if rest and rest != "]":
+                            raise ValueError("Upstox master JSON ended early")
+                        return
+                    break
+                yield obj
+                idx = end
+            if not chunk:
+                return
+
+
+def _format_expiry(raw) -> str | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        ms = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if ms <= 0:
+        return None
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%d-%b-%y").upper()
+
+
+def _num(raw, *, divide: float = 1):
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw) / divide
+    except (TypeError, ValueError):
+        return None
+    return value
+
+
+_INDEX_ALIASES = {
+    "NIFTY 50": "NIFTY",
+    "NIFTY NEXT 50": "NIFTYNXT50",
+    "NIFTY FIN SERVICE": "FINNIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "NIFTY MID SELECT": "MIDCPNIFTY",
+    "INDIA VIX": "INDIAVIX",
+    "NIFTY 100": "NIFTY100",
+    "NIFTY 200": "NIFTY200",
+    "NIFTY 500": "NIFTY500",
+}
+
+_GLOBAL_INDEX_ALIASES = {
+    "^HSI": "HANGSENG",
+    "^DJI": "DOWJONES",
+    "^FTSE": "FTSE100",
+    "^GSPC": "SP500",
+    "GIFT NIFTY": "GIFTNIFTY",
+    "^GDAXI": "DAX",
+    "^N225": "NIKKEI225",
+}
+
+_BSE_INDEX_ALIASES = {
+    "SNSX50": "SENSEX50",
+    "SENSEX": "SENSEX",
+}
+
+
+# Index plus its futures and options. Checked longest-first so BANKNIFTY is
+# not treated as a NIFTY contract.
+_KEPT_UNDERLYINGS = ("BANKNIFTY", "NIFTY", "SENSEX")
+
+
+def _kept_underlying(symbol: str) -> bool:
+    """True for NIFTY, BANKNIFTY, SENSEX and their FUT/CE/PE contracts."""
+    if symbol in _KEPT_UNDERLYINGS:
+        return True
+    for base in _KEPT_UNDERLYINGS:
+        if not symbol.startswith(base):
+            continue
+        rest = symbol[len(base):]
+        # Reformatted contract: DDMMMYY then FUT, or strike + CE/PE.
+        if (
+            len(rest) >= 9
+            and rest[:2].isdigit()
+            and rest[2:5].isalpha()
+            and rest[5:7].isdigit()
+            and (rest[7:] == "FUT" or rest.endswith(("CE", "PE")))
+        ):
+            return True
+    return False
+
+
+def _row_from_upstox(item: dict) -> dict | None:
+    segment = item.get("segment")
+    exchange = _EXCHANGE_MAP.get(segment)
+    if not exchange:
+        return None
+    trading_symbol = str(item.get("trading_symbol") or "").strip()
+    instrument_type = str(item.get("instrument_type") or "").strip()
+    if not trading_symbol:
+        return None
+    symbol = _reformat_symbol({"symbol": trading_symbol, "instrumenttype": instrument_type})
+    symbol = _INDEX_ALIASES.get(symbol, symbol)
+    if exchange == "GLOBAL_INDEX":
+        symbol = _GLOBAL_INDEX_ALIASES.get(symbol, symbol)
+    elif exchange == "BSE_INDEX":
+        symbol = _BSE_INDEX_ALIASES.get(symbol, symbol)
+    if not _kept_underlying(symbol):
+        return None
+    name = item.get("name")
+    name = str(name).strip()[:100] if name else None
+    lot = _num(item.get("lot_size"))
+    return {
+        "symbol": symbol[:100],
+        "brsymbol": trading_symbol[:100],
+        "name": name,
+        "exchange": exchange,
+        "brexchange": str(segment)[:20],
+        "token": str(item.get("instrument_key") or "")[:50] or None,
+        "expiry": _format_expiry(item.get("expiry")),
+        "strike": _num(item.get("strike_price")),
+        "lotsize": int(lot) if lot is not None else None,
+        "instrumenttype": instrument_type[:20] or None,
+        "tick_size": _num(item.get("tick_size"), divide=100),
+    }
+
+
 def master_contract_download() -> dict:
-    """Download and process Upstox master contracts into the symtoken table."""
+    """Download the Upstox instrument file and store Nifty, Bank Nifty, and Sensex.
+
+    Upstox publishes one complete file, so the download is still the full
+    market. Only those three indexes and their futures and options are
+    written to ``symtoken``. Rows are streamed into a side table and swapped
+    in at the end, so a killed download does not leave the live symbol table
+    empty.
+    """
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     url = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
     gz_path = str(TMP_DIR / "temp_upstox.json.gz")
     json_path = str(TMP_DIR / "upstox.json")
 
     try:
         _download_and_unzip(url, gz_path, json_path)
-        token_df = _process_json(json_path)
-        _cleanup_temp(gz_path, json_path)
 
-        async def _db_ops():
+        async def _db_ops() -> int:
             engine, session_factory = _build_isolated_engine_and_session()
+            inserted = 0
             try:
                 async with session_factory() as session:
+                    await session.execute(text("DROP TABLE IF EXISTS symtoken_load"))
+                    await session.execute(text(_LOAD_TABLE_SQL))
+                    await session.commit()
+                    batch: list[dict] = []
+                    for item in _iter_json_array(json_path):
+                        row = _row_from_upstox(item)
+                        if row is None:
+                            continue
+                        batch.append(row)
+                        if len(batch) >= 1000:
+                            await session.execute(text(_INSERT_SQL), batch)
+                            await session.commit()
+                            inserted += len(batch)
+                            batch.clear()
+                    if batch:
+                        await session.execute(text(_INSERT_SQL), batch)
+                        await session.commit()
+                        inserted += len(batch)
+                    if inserted == 0:
+                        await session.execute(text("DROP TABLE IF EXISTS symtoken_load"))
+                        await session.commit()
+                        raise RuntimeError("No instruments parsed from Upstox master")
+                    logger.info(
+                        "Loaded %d Nifty, Bank Nifty, and Sensex instruments; swapping symbol table",
+                        inserted,
+                    )
                     async with session.begin():
-                        logger.info("Clearing symtoken table")
-                        await session.execute(text("DELETE FROM symtoken"))
-                        data_dict = token_df.to_dict(orient="records")
-                        # Replace NaN with None for asyncpg compatibility
-                        import math
-                        for row in data_dict:
-                            for k, v in row.items():
-                                if isinstance(v, float) and math.isnan(v):
-                                    row[k] = None
-                        logger.info("Performing bulk insert of %d records", len(data_dict))
-                        await session.execute(
-                            text(
-                                "INSERT INTO symtoken (symbol, brsymbol, name, exchange, brexchange, "
-                                "token, expiry, strike, lotsize, instrumenttype, tick_size) "
-                                "VALUES (:symbol, :brsymbol, :name, :exchange, :brexchange, "
-                                ":token, :expiry, :strike, :lotsize, :instrumenttype, :tick_size)"
-                            ),
-                            data_dict,
-                        )
-                logger.info("Bulk insert completed with %d records", len(data_dict))
+                        await session.execute(text("DROP TABLE symtoken"))
+                        await session.execute(text("ALTER TABLE symtoken_load RENAME TO symtoken"))
+                        await session.execute(text(
+                            "CREATE INDEX IF NOT EXISTS ix_symtoken_symbol ON symtoken (symbol)"
+                        ))
+                        await session.execute(text(
+                            "CREATE INDEX IF NOT EXISTS ix_symtoken_brsymbol ON symtoken (brsymbol)"
+                        ))
+                        await session.execute(text(
+                            "CREATE INDEX IF NOT EXISTS ix_symtoken_exchange ON symtoken (exchange)"
+                        ))
+                        await session.execute(text(
+                            "CREATE INDEX IF NOT EXISTS ix_symtoken_token ON symtoken (token)"
+                        ))
+                        await session.execute(text(
+                            "CREATE INDEX IF NOT EXISTS idx_symtoken_symbol_exchange "
+                            "ON symtoken (symbol, exchange)"
+                        ))
+                        await session.execute(text(
+                            "CREATE INDEX IF NOT EXISTS idx_symtoken_brsymbol_exchange "
+                            "ON symtoken (brsymbol, exchange)"
+                        ))
+                return inserted
             finally:
                 await engine.dispose()
 
-        asyncio.run(_db_ops())
+        count = asyncio.run(_db_ops())
+        _cleanup_temp(gz_path, json_path)
 
         # Mirror the freshly-inserted rows into Redis, then reload in-memory dicts
         async def _refresh_caches():
@@ -303,7 +537,7 @@ def master_contract_download() -> dict:
         asyncio.run(_refresh_caches())
 
         logger.info("Upstox master contract download completed successfully")
-        return {"status": "success", "message": "Upstox master contracts downloaded", "count": len(token_df)}
+        return {"status": "success", "message": "Upstox master contracts downloaded", "count": count}
 
     except Exception as e:
         logger.error("Upstox master contract download failed: %s", e)

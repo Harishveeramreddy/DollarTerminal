@@ -11,25 +11,26 @@ We mirror it into Redis so that:
 - **Master-contract download** rewrites Redis after the DB bulk-insert so
   the caches stay in sync.
 
-Five hashes mirror the five in-memory lookup dicts used by ``order_data``:
+One compressed blob holds the raw rows. The five lookup dicts are rebuilt in
+process memory on load. Expanding those rows into five Redis hashes (~400k
+fields) overflows a small ``maxmemory`` and Redis then rejects ``HSET`` with
+``command not allowed when used memory > 'maxmemory'``.
 
 ===========================  ==========================================
-Redis hash key               Field -> value
+Redis key                    Value
 ===========================  ==========================================
-symtoken:tok2sym             token -> symbol
-symtoken:tok2symex           token -> "symbol||exchange"
-symtoken:symex2tok           "symbol||exchange" -> token
-symtoken:symex2brsym         "symbol||exchange" -> brsymbol
-symtoken:brsymex2sym         "brsymbol||exchange" -> symbol
-symtoken:ready               JSON sentinel {count, ts}
+symtoken:rows                zlib + base64 JSON rows
+symtoken:ready               JSON sentinel {rows, bytes, ts}
 ===========================  ==========================================
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import time
+import zlib
 from typing import Iterable
 
 from sqlalchemy import text
@@ -39,10 +40,9 @@ from backend.config import get_settings
 from backend.utils.redis_client import (
     cache_delete,
     cache_exists,
+    cache_get_text,
     cache_set_json,
-    get_redis,
-    hash_hgetall,
-    hash_hmset_pipelined,
+    cache_set_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,18 +50,16 @@ logger = logging.getLogger(__name__)
 SEP = "||"
 
 KEY_READY = "symtoken:ready"
-KEY_TOK2SYM = "symtoken:tok2sym"
-KEY_TOK2SYMEX = "symtoken:tok2symex"
-KEY_SYMEX2TOK = "symtoken:symex2tok"
-KEY_SYMEX2BRSYM = "symtoken:symex2brsym"
-KEY_BRSYMEX2SYM = "symtoken:brsymex2sym"
+KEY_ROWS = "symtoken:rows"
 
-ALL_HASH_KEYS = (
-    KEY_TOK2SYM,
-    KEY_TOK2SYMEX,
-    KEY_SYMEX2TOK,
-    KEY_SYMEX2BRSYM,
-    KEY_BRSYMEX2SYM,
+# Previous layout: five hashes, ~100k fields each. Deleted on clear/warm so a
+# full instance can accept the compact blob.
+LEGACY_HASH_KEYS = (
+    "symtoken:tok2sym",
+    "symtoken:tok2symex",
+    "symtoken:symex2tok",
+    "symtoken:symex2brsym",
+    "symtoken:brsymex2sym",
 )
 
 
@@ -80,14 +78,39 @@ def _session_factory():
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False), engine
 
 
+def _pack_rows(rows: Iterable[tuple[str, str, str, str]]) -> str:
+    """zlib + base64 JSON. One Redis string instead of five expanded hashes."""
+    raw = json.dumps(list(rows), separators=(",", ":")).encode()
+    return base64.b64encode(zlib.compress(raw, level=6)).decode("ascii")
+
+
+def _unpack_rows(payload: str) -> list[tuple[str, str, str, str]]:
+    data = json.loads(zlib.decompress(base64.b64decode(payload)))
+    return [tuple(row) for row in data]
+
+
+def _empty_memory_dicts() -> tuple[
+    dict[str, str],
+    dict[str, tuple[str, str]],
+    dict[tuple[str, str], str],
+    dict[tuple[str, str], str],
+    dict[tuple[str, str], str],
+]:
+    return {}, {}, {}, {}, {}
+
+
 async def is_ready() -> bool:
-    """Return True if Redis holds a populated master-contract cache."""
-    return await cache_exists(KEY_READY)
+    """Return True if Redis holds the compressed master-contract blob.
+
+    The ready sentinel is not enough: an older warm could set it after Redis
+    rejected the last hash. The blob is the actual cache.
+    """
+    return await cache_exists(KEY_ROWS)
 
 
 async def clear() -> None:
-    """Remove all master-contract entries from Redis."""
-    await cache_delete(KEY_READY, *ALL_HASH_KEYS)
+    """Remove the master-contract blob, sentinel, and any legacy hashes."""
+    await cache_delete(KEY_ROWS, KEY_READY, *LEGACY_HASH_KEYS)
 
 
 async def _fetch_rows_from_db() -> list[tuple[str, str, str, str]]:
@@ -174,24 +197,29 @@ async def warm_from_db() -> int:
         await clear()
         return 0
 
-    tok2sym, tok2symex, symex2tok, symex2brsym, brsymex2sym = _build_hash_dicts(rows)
-
+    payload = _pack_rows(rows)
+    # Drop the old five-hash layout first. Those keys are what filled maxmemory;
+    # the compact blob is written only after that space is free.
     await clear()
-    total = 0
-    total += await hash_hmset_pipelined(KEY_TOK2SYM, tok2sym)
-    total += await hash_hmset_pipelined(KEY_TOK2SYMEX, tok2symex)
-    total += await hash_hmset_pipelined(KEY_SYMEX2TOK, symex2tok)
-    total += await hash_hmset_pipelined(KEY_SYMEX2BRSYM, symex2brsym)
-    total += await hash_hmset_pipelined(KEY_BRSYMEX2SYM, brsymex2sym)
+    if not await cache_set_text(KEY_ROWS, payload, ttl_seconds=0):
+        logger.error(
+            "symtoken cache warm failed: Redis rejected %d rows (%d bytes compressed). "
+            "Ready sentinel was not set.",
+            len(rows),
+            len(payload),
+        )
+        return 0
 
     await cache_set_json(
         KEY_READY,
-        {"rows": len(rows), "ts": int(time.time())},
-        ttl_seconds=0,  # sentinel is persistent (see note below)
+        {"rows": len(rows), "bytes": len(payload), "ts": int(time.time())},
+        ttl_seconds=0,
     )
 
     logger.info(
-        "symtoken cache warmed into Redis: %d rows -> %d hash fields", len(rows), total
+        "symtoken cache warmed into Redis: %d rows, %d bytes compressed",
+        len(rows),
+        len(payload),
     )
     return len(rows)
 
@@ -209,16 +237,12 @@ async def load_into_memory_dicts() -> tuple[
     the second dict's values are ``(symbol, exchange)`` tuples.
     Returns all-empty dicts if Redis is empty / unreachable.
     """
-    tok2sym_raw = await hash_hgetall(KEY_TOK2SYM)
-    tok2symex_raw = await hash_hgetall(KEY_TOK2SYMEX)
-    symex2tok_raw = await hash_hgetall(KEY_SYMEX2TOK)
-    symex2brsym_raw = await hash_hgetall(KEY_SYMEX2BRSYM)
-    brsymex2sym_raw = await hash_hgetall(KEY_BRSYMEX2SYM)
-
-    tok2sym = dict(tok2sym_raw)
-    tok2symex = {tok: _decode_pair(v) for tok, v in tok2symex_raw.items()}
-    symex2tok = {_decode_pair(k): v for k, v in symex2tok_raw.items()}
-    symex2brsym = {_decode_pair(k): v for k, v in symex2brsym_raw.items()}
-    brsymex2sym = {_decode_pair(k): v for k, v in brsymex2sym_raw.items()}
-
-    return tok2sym, tok2symex, symex2tok, symex2brsym, brsymex2sym
+    payload = await cache_get_text(KEY_ROWS)
+    if not payload:
+        return _empty_memory_dicts()
+    try:
+        return memory_dicts_from_rows(_unpack_rows(payload))
+    except Exception:
+        logger.exception("symtoken blob in Redis could not be decoded — dropping it")
+        await cache_delete(KEY_ROWS, KEY_READY)
+        return _empty_memory_dicts()

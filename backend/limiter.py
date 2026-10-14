@@ -14,4 +14,7 @@ _settings = get_settings()
 limiter = Limiter(
     key_func=get_remote_address,
     storage_uri=_settings.redis_url,
+    # Separate pool from the app client. Kept small so both stay under the
+    # Render Key Value free cap of 50 connections.
+    storage_options={"max_connections": 10},
 )

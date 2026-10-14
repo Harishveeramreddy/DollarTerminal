@@ -502,13 +502,13 @@ All keys are namespaced under the `openbull:` prefix so the instance can be shar
 | `api_key:invalid:<sha256>`       | `1` (negative cache)                           | 5 min    | API key rotation                                |
 | `broker_ctx:<user_id>`           | `{broker_name, auth_token, broker_config}`     | 1 h      | Logout, OAuth callback, broker config update    |
 | `api_ctx:<user_id>`              | same shape, used by external API path          | 1 h      | Same as `broker_ctx`                            |
-| `symtoken:tok2sym` etc. (5 hashes) | Token <-> symbol <-> brsymbol mappings       | none     | Master-contract download (rewrites all 5 keys)  |
-| `symtoken:ready`                 | `{count, ts}` sentinel                         | none     | Master-contract download                        |
+| `symtoken:rows`                  | zlib + base64 JSON of symtoken rows           | none     | Master-contract download                        |
+| `symtoken:ready`                 | `{rows, bytes, ts}` sentinel                   | none     | Master-contract download                        |
 | `md:<exchange>:<symbol>`         | Latest LTP / quote / depth snapshot            | 60 s     | Overwritten on every tick                       |
 
 `utils/redis_client.py` exposes `cache_get_json`, `cache_set_json`, `cache_delete`, `cache_delete_pattern`, and pipelined `hash_hmset_pipelined`. On Redis outages every helper logs and returns the safe-empty value -- the request still completes against PostgreSQL.
 
-The `symtoken` mirror is what lets the app boot fast: the master-contract table holds ~120k rows, and rebuilding the in-memory lookup dicts from Postgres takes seconds; rehydrating from the Redis hashes takes milliseconds.
+The `symtoken` mirror is what lets the app boot fast: the master-contract table holds ~120k rows, and rebuilding the in-memory lookup dicts from Postgres takes seconds; rehydrating from the compressed Redis blob takes milliseconds. The five lookup dicts are built in process memory. They are not stored as Redis hashes — that layout overflowed `maxmemory`.
 
 ## Logging & Audit
 

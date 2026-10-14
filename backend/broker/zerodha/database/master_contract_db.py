@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 logger = logging.getLogger(__name__)
 
 TMP_DIR = Path(__file__).resolve().parents[4] / "tmp"
-TMP_DIR.mkdir(exist_ok=True)
 
 
 def _build_isolated_engine_and_session():
@@ -275,6 +274,7 @@ def _cleanup_temp(output_path: str):
 
 def master_contract_download(auth_token: str | None = None) -> dict:
     """Download and process Zerodha master contracts into the symtoken table."""
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     output_path = str(TMP_DIR / "zerodha.csv")
 
     try:

@@ -5,9 +5,12 @@ Symbol service - orchestrates master contract download and symbol search.
 import importlib
 import logging
 import re
+import threading
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_download_lock = threading.Lock()
 
 
 def download_master_contracts(broker_name: str, auth_token: str | None = None) -> dict[str, Any]:
@@ -20,21 +23,76 @@ def download_master_contracts(broker_name: str, auth_token: str | None = None) -
     Returns:
         dict with status/message/count
     """
-    try:
-        module_path = f"backend.broker.{broker_name}.database.master_contract_db"
-        module = importlib.import_module(module_path)
-    except ImportError as e:
-        logger.error("Failed to import master contract module for %s: %s", broker_name, e)
-        return {"status": "error", "message": f"Broker '{broker_name}' master contract module not found"}
+    if not _download_lock.acquire(blocking=False):
+        return {"status": "running", "message": "Master contract download already running"}
 
     try:
-        if broker_name == "zerodha":
-            return module.master_contract_download(auth_token=auth_token)
-        else:
+        try:
+            module_path = f"backend.broker.{broker_name}.database.master_contract_db"
+            module = importlib.import_module(module_path)
+        except ImportError as e:
+            logger.error("Failed to import master contract module for %s: %s", broker_name, e)
+            return {"status": "error", "message": f"Broker '{broker_name}' master contract module not found"}
+
+        try:
+            if broker_name == "zerodha":
+                return module.master_contract_download(auth_token=auth_token)
             return module.master_contract_download()
-    except Exception as e:
-        logger.error("Master contract download failed for %s: %s", broker_name, e)
-        return {"status": "error", "message": str(e)}
+        except Exception as e:
+            logger.error("Master contract download failed for %s: %s", broker_name, e)
+            return {"status": "error", "message": str(e)}
+    finally:
+        _download_lock.release()
+
+
+def resume_master_contract_if_empty() -> None:
+    """Reload contracts when a previous login download died before finishing.
+
+    The symbol table is filled only by that download. A Render restart leaves
+    the APIs up and the table empty, so expiry and search return no rows.
+    """
+    from sqlalchemy import create_engine, text
+
+    from backend.config import get_settings
+    from backend.security import decrypt_value
+    from backend.services.master_contract_status import set_downloading, set_error, set_success
+
+    engine = create_engine(get_settings().sync_database_url, future=True)
+    try:
+        with engine.connect() as conn:
+            count = conn.execute(text("SELECT COUNT(*) FROM symtoken")).scalar() or 0
+            if count:
+                return
+            row = conn.execute(
+                text(
+                    "SELECT broker_name, access_token FROM broker_auth "
+                    "WHERE is_revoked = false ORDER BY id DESC LIMIT 1"
+                )
+            ).first()
+    except Exception:
+        logger.exception("Could not check whether master contracts need reloading")
+        return
+    finally:
+        engine.dispose()
+
+    if row is None:
+        logger.info("Symbol table is empty and no broker session is stored")
+        return
+
+    broker_name = row[0]
+    try:
+        auth_token = decrypt_value(row[1]) if row[1] else None
+    except Exception:
+        logger.exception("Could not decrypt broker token for contract reload")
+        auth_token = None
+
+    logger.info("Symbol table is empty; reloading %s master contracts", broker_name)
+    set_downloading(broker_name)
+    result = download_master_contracts(broker_name, auth_token=auth_token)
+    if result.get("status") == "success":
+        set_success(broker_name, result.get("count", 0))
+    elif result.get("status") != "running":
+        set_error(broker_name, result.get("message", "Master contract reload failed"))
 
 
 _OPTION_SYMBOL_PREFIX_RE = re.compile(r"^([A-Z0-9]+?)(\d{2}[A-Z]{3}\d{2})\d")

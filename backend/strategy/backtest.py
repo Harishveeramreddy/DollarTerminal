@@ -47,6 +47,9 @@ _LOT_FALLBACK = {
     "NIFTY": 75, "BANKNIFTY": 30, "FINNIFTY": 65,
     "MIDCPNIFTY": 120, "SENSEX": 20, "BANKEX": 30,
 }
+# These indexes no longer list weekly options. A backtest must use the
+# monthly expiry (the last expiry of the calendar month), never a Tuesday weekly.
+_MONTHLY_ONLY = {"BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"}
 
 
 def _ist_dt(ts: float) -> datetime:
@@ -124,11 +127,6 @@ def _option_expiry_from_symbol(symbol: str) -> Optional[date]:
     return _parse_expiry_date(m.group(1))
 
 
-def _is_last_of_calendar_month(target: date, all_dates: list[date]) -> bool:
-    same = [d for d in all_dates if d.year == target.year and d.month == target.month]
-    return bool(same) and target == max(same)
-
-
 def _listed_option_expiries(base: str, exchange: str) -> list[date]:
     rows = _run_query(
         "SELECT DISTINCT expiry FROM symtoken "
@@ -191,21 +189,27 @@ def _resolve_option_compact(
     asof: date,
     listed: list[date],
     monthly_compact: str,
+    underlying: str = "",
 ) -> str:
     """Concrete ``DDMMMYY`` for an option expiry rank as of ``asof``.
 
-    ``listed`` only ever holds *currently tradable* contracts — the symbol master
-    is truncated and rebuilt daily — so for a backtest ``asof`` it is usually
-    empty and the Tuesday ladder is synthesized instead. Entries beyond a
-    45-day horizon are ignored so a live master cannot pull a 2026 weekly into a
-    2025 replay.
+    ``listed`` is the live symbol master plus Upstox expired expiries. Entries
+    beyond a 45-day horizon are ignored so a later weekly cannot be pulled into
+    an older replay. If nothing is listed in that window, a Tuesday ladder is
+    used instead.
+
+    Bank Nifty, Fin Nifty, Midcap Nifty, and Bankex are monthly-only. They
+    always use the futures month expiry, even if the script asks for a week.
     """
+    if (underlying or "").upper() in _MONTHLY_ONLY:
+        return monthly_compact
     r = (rank or "current_month").strip().lower()
     if r not in ("current_week", "weekly", "next_week"):
         return monthly_compact
     horizon = asof + timedelta(days=45)
-    remaining = [d for d in listed if asof <= d <= horizon]
-    weeklies = [d for d in remaining if not _is_last_of_calendar_month(d, listed)]
+    # Nearest listed expiry, including the month-end Tuesday. That date is the
+    # weekly contract for that week; skipping it jumps current_week forward.
+    weeklies = [d for d in listed if asof <= d <= horizon]
     if not weeklies:
         weeklies = _weekly_ladder(asof)
     if not weeklies:
@@ -259,6 +263,7 @@ class HistoryHub:
         self._cache: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         self._failed: set[tuple[str, str, str]] = set()
         self._last_broker_symbol: Optional[str] = None
+        self._expired: Any = None
         self.fetches = 0
         self.missing: list[str] = []
 
@@ -294,6 +299,8 @@ class HistoryHub:
         rows = payload.get("data") if ok and isinstance(payload, dict) else None
         if not isinstance(rows, list) or not rows:
             rows = self._fyers_fallback(symbol, exchange, hist_interval, start, end)
+        if not rows:
+            rows = self._upstox_expired(symbol, exchange, hist_interval, start, end)
         minutes = python_market.interval_minutes("1d" if hist_interval == "D" else interval)
         out: list[dict[str, Any]] = []
         seen: set[int] = set()
@@ -369,6 +376,53 @@ class HistoryHub:
             cur = chunk_end + timedelta(days=1)
         return out
 
+    def expired_client(self) -> Any:
+        if self._expired is None and (self.broker or "").lower() == "upstox":
+            from backend.broker.upstox.api.expired import ExpiredClient
+
+            self._expired = ExpiredClient(self.auth_token)
+        return self._expired
+
+    def _upstox_expired(
+        self, symbol: str, exchange: str, interval: str, start: date, end: date,
+    ) -> list[dict[str, Any]]:
+        """Candles for a settled future or monthly option via Upstox."""
+        if (self.broker or "").lower() != "upstox":
+            return []
+        if exchange.upper() not in ("NFO", "BFO"):
+            return []
+        parsed = _OPENALGO_DERIV.match((symbol or "").upper())
+        if parsed is None:
+            return []
+        expiry = _parse_expiry_date(parsed.group("exp"))
+        if expiry is None:
+            return []
+        client = self.expired_client()
+        if client is None:
+            return []
+        base = parsed.group("base")
+        monthly_only = base in _MONTHLY_ONLY
+        if parsed.group("opt"):
+            try:
+                strike = float(parsed.group("strike"))
+            except (TypeError, ValueError):
+                return []
+            token = client.option_key(
+                base, expiry, strike, parsed.group("opt"), monthly_only=monthly_only,
+            )
+        else:
+            token = client.future_key(base, expiry)
+        if not token:
+            return []
+        self._last_broker_symbol = token
+        rows = client.candles(token, interval, start, end)
+        if rows:
+            logger.info(
+                "Upstox expired history %s %s..%s -> %d bars",
+                symbol, start.isoformat(), end.isoformat(), len(rows),
+            )
+        return rows
+
 
 def _session_bars(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
@@ -401,8 +455,13 @@ def _fut_from_db(base: str, exchange: str, compact: str) -> Optional[dict[str, A
 def _resolve_month_fut(
     hub: HistoryHub, base: str, exchange: str, year: int, month: int,
     start: date, end: date, interval: str,
+    preferred: Optional[list[date]] = None,
 ) -> Optional[dict[str, Any]]:
-    for d in _month_candidates(year, month):
+    dates: list[date] = []
+    for d in list(preferred or []) + _month_candidates(year, month):
+        if d not in dates:
+            dates.append(d)
+    for d in dates:
         compact = _compact(d)
         fut = _fut_from_db(base, exchange, compact) or {
             "symbol": f"{base}{compact}FUT",
@@ -590,6 +649,7 @@ class BacktestContext(IndicatorMixin):
             _ist_date(self.now_ts),
             self._listed_expiries,
             self.fut.get("expiry_compact") or "",
+            self.underlying,
         )
         max_itm = self.strike_step * max(15, int(strike_count or 40))
         universe = self._universe_for(compact)
@@ -1050,8 +1110,10 @@ def _methodology(
             f"{_fmt_hhmm(square_off_hhmm)} IST. Nothing is carried overnight."
         ),
         "expiry": (
-            "Open lots flatten at that option's expiry (weekly Tuesday or monthly): "
-            "next open, else last close, else intrinsic vs futures."
+            "Open lots flatten at that option's expiry. NIFTY weeklies use the "
+            "Tuesday ladder. BANKNIFTY, FINNIFTY, MIDCPNIFTY, and BANKEX use the "
+            "monthly expiry only. Fill is the next open, else the last close, "
+            "else intrinsic vs futures."
         ),
         "look_ahead": "candles(), LTP, OI and fills never see a future bar.",
     }
@@ -1156,9 +1218,22 @@ def run_backtest(
     opt_exch = python_market.fut_exchange(underlying_exchange)
     step = _STRIKE_STEP.get(base, 50)
     hub = HistoryHub(auth_token=auth_token, broker=broker, config=config)
+    monthly_by_month: dict[tuple[int, int], date] = {}
+    expired = hub.expired_client()
+    if expired is not None:
+        _progress(f"Loading {base} monthly expiries…", 3)
+        for d in expired.monthly_expiries(base):
+            monthly_by_month[(d.year, d.month)] = d
 
     _progress("Resolving monthly futures…", 4)
     listed_expiries = _listed_option_expiries(base, opt_exch)
+    if expired is not None:
+        seen = set(listed_expiries)
+        for d in expired.expiries(base):
+            if d not in seen:
+                listed_expiries.append(d)
+                seen.add(d)
+        listed_expiries.sort()
     segments: list[dict[str, Any]] = []
     cursor = date(window_start.year, window_start.month, 1)
     last_month = date(window_end.year, window_end.month, 1)
@@ -1174,9 +1249,11 @@ def run_backtest(
             f"Loading {base} futures for {cursor.strftime('%b %Y')} ({month_i}/{month_n})…",
             4 + (18 * month_i / max(month_n, 1)),
         )
+        preferred_expiry = monthly_by_month.get((cursor.year, cursor.month))
         seg = _resolve_month_fut(
             hub, base, opt_exch, cursor.year, cursor.month,
             warmup_start, window_end, hist_interval,
+            preferred=[preferred_expiry] if preferred_expiry else None,
         )
         if seg:
             in_window = [
@@ -1199,15 +1276,19 @@ def run_backtest(
     )
     if not segments:
         _progress("No futures history in this window", 100)
+        plan_note = ""
+        if expired is not None and getattr(expired, "plan_error", None):
+            plan_note = " " + expired.plan_error
         hint = (
             ""
-            if (broker or "").lower() == "fyers"
+            if (broker or "").lower() in ("fyers", "upstox")
             else (
                 f" {broker} resolves history through the symbol master, which is "
                 "rebuilt daily and drops expired contracts — connect a Fyers "
                 "session to backtest past expiries."
             )
         )
+        hint = hint + plan_note
         return {
             "ok": False,
             "error": (

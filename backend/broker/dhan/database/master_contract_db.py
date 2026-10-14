@@ -21,7 +21,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 logger = logging.getLogger(__name__)
 
 TMP_DIR = Path(__file__).resolve().parents[4] / "tmp"
-TMP_DIR.mkdir(exist_ok=True)
 
 
 def _build_isolated_engine_and_session():
@@ -271,6 +270,7 @@ def master_contract_download(auth_token: str | None = None) -> dict:
     Note: Dhan's scrip master CSV is publicly accessible and does NOT require
     auth_token. The argument is kept for openbull contract parity.
     """
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     output_path = str(TMP_DIR / "dhan_master.csv")
 
     try:

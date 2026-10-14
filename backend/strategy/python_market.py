@@ -272,7 +272,7 @@ def _fetch_itm_chain(
             "option_type": opt_type,
             "strike": strike,
             "oi": oi,
-            "ltp": leg.get("ltp"),
+            "ltp": _usable_price(leg),
             "lotsize": lot_i,
             "expiry": compact,
             "atm_strike": atm,
@@ -379,6 +379,27 @@ def _as_float(value: Any) -> float:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _usable_price(leg: dict[str, Any]) -> float:
+    """Last price, or the previous close / bid-ask when the broker sent 0.
+
+    A missing instrument token (incomplete symbol cache) still yields 0 for
+    every field. A live quote with only a close or a two-sided market does not.
+    """
+    for key in ("ltp", "prev_close", "close"):
+        px = _as_float(leg.get(key))
+        if px > 0:
+            return px
+    bid = _as_float(leg.get("bid"))
+    ask = _as_float(leg.get("ask"))
+    if bid > 0 and ask > 0:
+        return (bid + ask) / 2.0
+    if bid > 0:
+        return bid
+    if ask > 0:
+        return ask
+    return 0.0
 
 
 def fetch_available_cash(

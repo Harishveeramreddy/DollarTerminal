@@ -35,7 +35,9 @@ COPY alembic.ini migrate_all.py ./
 COPY --from=frontend-build /app/frontend/dist /usr/share/nginx/html
 COPY docker/nginx.conf.template /app/docker/nginx.conf.template
 COPY docker/start.sh /app/docker/start.sh
-RUN chmod 0555 /app/docker/start.sh
+RUN chmod 0555 /app/docker/start.sh \
+    && mkdir -p /app/tmp \
+    && chown openbull:openbull /app/tmp
 
 EXPOSE 10000
 USER openbull
