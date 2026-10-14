@@ -389,6 +389,31 @@ _BSE_INDEX_ALIASES = {
 }
 
 
+# Index plus its futures and options. Checked longest-first so BANKNIFTY is
+# not treated as a NIFTY contract.
+_KEPT_UNDERLYINGS = ("BANKNIFTY", "NIFTY", "SENSEX")
+
+
+def _kept_underlying(symbol: str) -> bool:
+    """True for NIFTY, BANKNIFTY, SENSEX and their FUT/CE/PE contracts."""
+    if symbol in _KEPT_UNDERLYINGS:
+        return True
+    for base in _KEPT_UNDERLYINGS:
+        if not symbol.startswith(base):
+            continue
+        rest = symbol[len(base):]
+        # Reformatted contract: DDMMMYY then FUT, or strike + CE/PE.
+        if (
+            len(rest) >= 9
+            and rest[:2].isdigit()
+            and rest[2:5].isalpha()
+            and rest[5:7].isdigit()
+            and (rest[7:] == "FUT" or rest.endswith(("CE", "PE")))
+        ):
+            return True
+    return False
+
+
 def _row_from_upstox(item: dict) -> dict | None:
     segment = item.get("segment")
     exchange = _EXCHANGE_MAP.get(segment)
@@ -404,6 +429,8 @@ def _row_from_upstox(item: dict) -> dict | None:
         symbol = _GLOBAL_INDEX_ALIASES.get(symbol, symbol)
     elif exchange == "BSE_INDEX":
         symbol = _BSE_INDEX_ALIASES.get(symbol, symbol)
+    if not _kept_underlying(symbol):
+        return None
     name = item.get("name")
     name = str(name).strip()[:100] if name else None
     lot = _num(item.get("lot_size"))
@@ -423,12 +450,13 @@ def _row_from_upstox(item: dict) -> dict | None:
 
 
 def master_contract_download() -> dict:
-    """Download and process Upstox master contracts into the symtoken table.
+    """Download the Upstox instrument file and store Nifty, Bank Nifty, and Sensex.
 
-    Rows are streamed into a side table and swapped in at the end, so a
-    killed download does not leave the live symbol table empty. The Upstox
-    file is large enough to exhaust a 512 MB Render instance if it is loaded
-    with pandas in the web process.
+    Upstox publishes one complete file, so the download is still the full
+    market. Only those three indexes and their futures and options are
+    written to ``symtoken``. Rows are streamed into a side table and swapped
+    in at the end, so a killed download does not leave the live symbol table
+    empty.
     """
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     url = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
@@ -465,7 +493,10 @@ def master_contract_download() -> dict:
                         await session.execute(text("DROP TABLE IF EXISTS symtoken_load"))
                         await session.commit()
                         raise RuntimeError("No instruments parsed from Upstox master")
-                    logger.info("Loaded %d Upstox instruments; swapping symbol table", inserted)
+                    logger.info(
+                        "Loaded %d Nifty, Bank Nifty, and Sensex instruments; swapping symbol table",
+                        inserted,
+                    )
                     async with session.begin():
                         await session.execute(text("DROP TABLE symtoken"))
                         await session.execute(text("ALTER TABLE symtoken_load RENAME TO symtoken"))
