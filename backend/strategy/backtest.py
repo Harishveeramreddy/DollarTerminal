@@ -127,11 +127,6 @@ def _option_expiry_from_symbol(symbol: str) -> Optional[date]:
     return _parse_expiry_date(m.group(1))
 
 
-def _is_last_of_calendar_month(target: date, all_dates: list[date]) -> bool:
-    same = [d for d in all_dates if d.year == target.year and d.month == target.month]
-    return bool(same) and target == max(same)
-
-
 def _listed_option_expiries(base: str, exchange: str) -> list[date]:
     rows = _run_query(
         "SELECT DISTINCT expiry FROM symtoken "
@@ -198,11 +193,10 @@ def _resolve_option_compact(
 ) -> str:
     """Concrete ``DDMMMYY`` for an option expiry rank as of ``asof``.
 
-    ``listed`` only ever holds *currently tradable* contracts — the symbol master
-    is truncated and rebuilt daily — so for a backtest ``asof`` it is usually
-    empty and the Tuesday ladder is synthesized instead. Entries beyond a
-    45-day horizon are ignored so a live master cannot pull a 2026 weekly into a
-    2025 replay.
+    ``listed`` is the live symbol master plus Upstox expired expiries. Entries
+    beyond a 45-day horizon are ignored so a later weekly cannot be pulled into
+    an older replay. If nothing is listed in that window, a Tuesday ladder is
+    used instead.
 
     Bank Nifty, Fin Nifty, Midcap Nifty, and Bankex are monthly-only. They
     always use the futures month expiry, even if the script asks for a week.
@@ -213,8 +207,9 @@ def _resolve_option_compact(
     if r not in ("current_week", "weekly", "next_week"):
         return monthly_compact
     horizon = asof + timedelta(days=45)
-    remaining = [d for d in listed if asof <= d <= horizon]
-    weeklies = [d for d in remaining if not _is_last_of_calendar_month(d, listed)]
+    # Nearest listed expiry, including the month-end Tuesday. That date is the
+    # weekly contract for that week; skipping it jumps current_week forward.
+    weeklies = [d for d in listed if asof <= d <= horizon]
     if not weeklies:
         weeklies = _weekly_ladder(asof)
     if not weeklies:
@@ -1232,6 +1227,13 @@ def run_backtest(
 
     _progress("Resolving monthly futures…", 4)
     listed_expiries = _listed_option_expiries(base, opt_exch)
+    if expired is not None:
+        seen = set(listed_expiries)
+        for d in expired.expiries(base):
+            if d not in seen:
+                listed_expiries.append(d)
+                seen.add(d)
+        listed_expiries.sort()
     segments: list[dict[str, Any]] = []
     cursor = date(window_start.year, window_start.month, 1)
     last_month = date(window_end.year, window_end.month, 1)
