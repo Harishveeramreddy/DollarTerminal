@@ -86,6 +86,28 @@ async def cache_set_json(key: str, value: Any, ttl_seconds: int) -> bool:
         return False
 
 
+async def cache_get_text(key: str) -> str | None:
+    """GET a raw string. Returns None on miss or Redis failure."""
+    try:
+        return await get_redis().get(_k(key))
+    except Exception as e:
+        logger.warning("Redis GET failed for %s: %s", key, e)
+        return None
+
+
+async def cache_set_text(key: str, value: str, ttl_seconds: int) -> bool:
+    """SET a raw string. Pass ttl_seconds<=0 for a persistent key."""
+    try:
+        if ttl_seconds and ttl_seconds > 0:
+            await get_redis().set(_k(key), value, ex=ttl_seconds)
+        else:
+            await get_redis().set(_k(key), value)
+        return True
+    except Exception as e:
+        logger.warning("Redis SET failed for %s: %s", key, e)
+        return False
+
+
 async def cache_mset_json(items: dict[str, Any], ttl_seconds: int, chunk: int = 200) -> bool:
     """SET many JSON values on one pooled connection. Empty input is a no-op."""
     if not items:

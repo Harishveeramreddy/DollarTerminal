@@ -23,6 +23,18 @@ from backend.services.quotes_service import get_multi_quotes_with_auth, get_quot
 logger = logging.getLogger(__name__)
 
 
+def _quote_body(quote: dict | None) -> dict:
+    """Broker plugins return fields flat or nested under ``data``."""
+    if not isinstance(quote, dict):
+        return {}
+    inner = quote.get("data")
+    if isinstance(inner, dict) and (
+        "ltp" in inner or "prev_close" in inner or "close" in inner
+    ):
+        return inner
+    return quote
+
+
 def _strike_labels(strikes: list[float], atm: float, count: int | None) -> list[dict]:
     """Return strikes around ATM with CE/PE labels (ITMn / ATM / OTMn)."""
     if atm not in strikes:
@@ -168,7 +180,7 @@ def get_option_chain(
                 if not meta:
                     row[itype.lower()] = None
                     continue
-                q = quotes_map.get(meta["symbol"], {})
+                q = _quote_body(quotes_map.get(meta["symbol"]))
                 row[itype.lower()] = {
                     "symbol": meta["symbol"],
                     "label": item[label_key],
@@ -176,7 +188,7 @@ def get_option_chain(
                     "open": q.get("open", 0),
                     "high": q.get("high", 0),
                     "low": q.get("low", 0),
-                    "prev_close": q.get("prev_close", 0),
+                    "prev_close": q.get("prev_close", q.get("close", 0)),
                     "volume": q.get("volume", 0),
                     "oi": q.get("oi", 0),
                     "bid": q.get("bid", 0),

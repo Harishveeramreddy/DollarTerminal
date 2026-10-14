@@ -5,12 +5,12 @@ Run from the openbull project root:
     uv run python backend/test/test_symtoken_cache.py
 
 What this script proves:
-  1. Warm from PostgreSQL -> Redis is populated and sentinel is set
-  2. Redis keys exist under openbull:symtoken:* with correct entry counts
+  1. Warm from PostgreSQL -> Redis blob is populated and sentinel is set
+  2. The compact row blob exists and the old five hashes are gone
   3. In-memory dicts hydrate correctly from Redis (no DB hit)
   4. A few real lookups return matching values
   5. The cache survives a simulated app restart (client recreated)
-  6. clear() wipes everything under openbull:symtoken:*
+  6. clear() wipes the blob, sentinel, and any legacy hashes
 
 It does NOT re-download the master contract from the broker.
 """
@@ -68,16 +68,12 @@ async def sample_row():
         await engine.dispose()
 
 
-async def redis_hash_sizes() -> dict[str, int]:
+async def legacy_hash_sizes() -> dict[str, int]:
     client = get_redis()
     sizes = {}
-    for k in symtoken_cache.ALL_HASH_KEYS:
+    for k in symtoken_cache.LEGACY_HASH_KEYS:
         sizes[k] = await client.hlen(f"{KEY_PREFIX}{k}")
     return sizes
-
-
-async def redis_hash_get(hash_key: str, field: str) -> str | None:
-    return await get_redis().hget(f"{KEY_PREFIX}{hash_key}", field)
 
 
 async def main():
@@ -100,30 +96,19 @@ async def main():
     print(f"warm_from_db() wrote {written} rows in {t1 - t0:.2f}s")
     assert written == db_count, f"row count mismatch: {written} vs {db_count}"
 
-    header("3. Inspect Redis hashes")
-    sizes = await redis_hash_sizes()
-    for k, n in sizes.items():
-        print(f"  openbull:{k:<24s}  {n:>7d} fields")
+    header("3. Inspect Redis blob")
+    blob = await get_redis().get(f"{KEY_PREFIX}{symtoken_cache.KEY_ROWS}")
+    print(f"  openbull:{symtoken_cache.KEY_ROWS}  {len(blob) if blob else 0} bytes")
+    assert blob, "compressed row blob missing"
     ready = await cache_get_json(symtoken_cache.KEY_READY)
     print(f"  openbull:{symtoken_cache.KEY_READY}  {ready}")
     assert await symtoken_cache.is_ready()
+    legacy = await legacy_hash_sizes()
+    for k, n in legacy.items():
+        print(f"  legacy openbull:{k:<24s}  {n:>7d} fields")
+        assert n == 0, f"legacy hash {k} still holds {n} fields"
 
-    header("4. Lookups via Redis (direct HGET)")
-    tok, sym, exch, brsym = probe
-    symex = f"{sym}{symtoken_cache.SEP}{exch}"
-    brsymex = f"{brsym}{symtoken_cache.SEP}{exch}" if brsym else None
-    v = await redis_hash_get(symtoken_cache.KEY_SYMEX2TOK, symex)
-    print(f"  symex2tok[{symex!r}] = {v!r}   (expected {tok!r})")
-    assert v == tok
-    v = await redis_hash_get(symtoken_cache.KEY_TOK2SYM, tok)
-    print(f"  tok2sym[{tok!r}] = {v!r}   (expected {sym!r})")
-    assert v == sym
-    if brsymex:
-        v = await redis_hash_get(symtoken_cache.KEY_BRSYMEX2SYM, brsymex)
-        print(f"  brsymex2sym[{brsymex!r}] = {v!r}   (expected {sym!r})")
-        assert v == sym
-
-    header("5. Hydrate in-memory dicts from Redis (no DB hit)")
+    header("4. Hydrate in-memory dicts from Redis (no DB hit)")
     t0 = time.perf_counter()
     (tok2sym, tok2symex, symex2tok, symex2brsym, brsymex2sym) = (
         await symtoken_cache.load_into_memory_dicts()
@@ -136,24 +121,24 @@ async def main():
     print(f"  symex2brsym   = {len(symex2brsym):>7d} entries")
     print(f"  brsymex2sym   = {len(brsymex2sym):>7d} entries")
 
-    # In-memory probe
+    tok, sym, exch, brsym = probe
     assert tok2sym[tok] == sym
     assert symex2tok[(sym, exch)] == tok
     assert tok2symex[tok] == (sym, exch)
+    if brsym:
+        assert brsymex2sym[(brsym, exch)] == sym
+        print(f"  brsymex2sym[{brsym!r}, {exch!r}] = {sym!r}")
 
-    header("6. Simulate app restart (client recreated)")
+    header("5. Simulate app restart (client recreated)")
     await close_redis()
     print("Redis client closed. Reopening…")
     # New get_redis() -> new connection pool -> same Redis server
     assert await symtoken_cache.is_ready(), "Cache missing after restart!"
-    sizes_after = await redis_hash_sizes()
-    print("Hash sizes after restart:")
-    for k, n in sizes_after.items():
-        print(f"  openbull:{k:<24s}  {n:>7d} fields")
-    assert sizes_after == sizes, "Sizes changed across restart!"
-    print("Cache persists across the simulated restart.")
+    blob_after = await get_redis().get(f"{KEY_PREFIX}{symtoken_cache.KEY_ROWS}")
+    assert blob_after == blob, "Blob changed across restart!"
+    print(f"Blob still {len(blob_after)} bytes after restart.")
 
-    header("7. _load_symbol_cache (upstox) — full path as invoked by main.py lifespan")
+    header("6. _load_symbol_cache (upstox) — full path as invoked by main.py lifespan")
     from backend.broker.upstox.mapping import order_data
     order_data._token_to_symbol = None  # reset to force a reload
     t0 = time.perf_counter()

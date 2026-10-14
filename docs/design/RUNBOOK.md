@@ -310,7 +310,8 @@ The `/websocket/test` page (dev only — `requires_broker`) lets you cherry-pick
 redis-cli
 > KEYS openbull:*
 > GET openbull:api_key:valid:abc...
-> HGETALL openbull:symtoken:tok2sym
+> GET openbull:symtoken:ready
+> STRLEN openbull:symtoken:rows
 ```
 
 All keys are namespaced under `openbull:`. To invalidate a user's cached broker context after manual DB tweaks:
