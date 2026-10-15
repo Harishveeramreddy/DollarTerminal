@@ -9,6 +9,7 @@ import { AppLayout } from "@/components/layout/AppLayout";
 import Home from "@/pages/Home";
 import Login from "@/pages/Login";
 import Setup from "@/pages/Setup";
+import Register from "@/pages/Register";
 import Dashboard from "@/pages/Dashboard";
 import BrokerConfig from "@/pages/BrokerConfig";
 import BrokerSelect from "@/pages/BrokerSelect";
@@ -78,6 +79,7 @@ function App() {
               <Route path="/" element={<Home />} />
               <Route path="/login" element={<Login />} />
               <Route path="/setup" element={<Setup />} />
+              <Route path="/userRegister" element={<Register />} />
 
               {/* Broker select (protected, no layout) */}
               <Route

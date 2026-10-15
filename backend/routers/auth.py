@@ -3,11 +3,11 @@ import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import get_settings
-from backend.database import async_session
 from backend.dependencies import get_db, get_current_user, invalidate_user_cache
 from backend.limiter import limiter
 from backend.models.user import User
@@ -68,6 +68,50 @@ async def setup(data: SetupRequest, request: Request, db: AsyncSession = Depends
     await db.commit()
     logger.info("Admin user '%s' created during setup with API key", data.username)
     return AuthResponse(status="success", message="Admin account created. Please login.")
+
+
+@router.post("/register", response_model=AuthResponse)
+@limiter.limit("10 per hour")
+async def register(data: SetupRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    """Create a non-admin account. The first account must still be created at /setup."""
+    result = await db.execute(select(func.count()).select_from(User))
+    if result.scalar() == 0:
+        raise HTTPException(
+            status_code=403,
+            detail="Create the first account at /setup.",
+        )
+
+    email = str(data.email).strip().lower()
+    taken = await db.execute(
+        select(User.id).where(
+            or_(User.username == data.username, func.lower(User.email) == email)
+        )
+    )
+    if taken.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=409, detail="Username or email is already registered")
+
+    user = User(
+        username=data.username,
+        email=email,
+        password_hash=hash_password(data.password),
+        is_admin=False,
+    )
+    db.add(user)
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Username or email is already registered")
+
+    new_api_key = generate_api_key()
+    db.add(ApiKey(
+        user_id=user.id,
+        api_key_hash=hash_api_key(new_api_key),
+        api_key_encrypted=encrypt_value(new_api_key),
+    ))
+    await db.commit()
+    logger.info("User '%s' registered", data.username)
+    return AuthResponse(status="success", message="Account created. Please login.")
 
 
 async def _resume_broker_if_valid(

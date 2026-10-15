@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import type { FormEvent } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, useLocation, Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -16,12 +16,16 @@ export default function Login() {
   const [needsSetup, setNeedsSetup] = useState(false);
   const { login, user } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const justRegistered = Boolean(
+    (location.state as { registered?: boolean } | null)?.registered,
+  );
 
   useEffect(() => {
-    if (user) {
+    if (user && !justRegistered) {
       navigate(user.broker_authenticated ? "/dashboard" : "/broker/select");
     }
-  }, [user, navigate]);
+  }, [user, justRegistered, navigate]);
 
   useEffect(() => {
     checkSetup()
@@ -71,6 +75,12 @@ export default function Login() {
         </CardHeader>
         <CardContent className="p-0 pt-5">
           <form onSubmit={handleSubmit} className="space-y-4">
+            {justRegistered && !error && (
+              <div className="rounded-md bg-emerald-100 p-3 text-sm text-emerald-800">
+                Account created. Sign in with your new username.
+              </div>
+            )}
+
             {error && (
               <div className="rounded-md bg-red-100 p-3 text-sm text-red-700">
                 {error}
@@ -117,11 +127,18 @@ export default function Login() {
               {submitting ? "Signing in..." : "Sign In"}
             </Button>
 
-            {needsSetup && (
+            {needsSetup ? (
               <p className="text-center text-sm text-slate-500">
                 First time?{" "}
                 <Link to="/setup" className="font-semibold text-slate-800 underline underline-offset-4">
                   Set up your account
+                </Link>
+              </p>
+            ) : (
+              <p className="text-center text-sm text-slate-500">
+                New here?{" "}
+                <Link to="/userRegister" className="font-semibold text-slate-800 underline underline-offset-4">
+                  Create an account
                 </Link>
               </p>
             )}
