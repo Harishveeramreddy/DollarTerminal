@@ -2068,11 +2068,13 @@ async def _apply_fill_to_state(
 ) -> None:
     """Mirror a filled order's price/qty into Redis run state.
 
-    Entry fills set ``leg.entry_avg`` and bump ``status='open'``. Exit
-    fills compute realized P&L = ``(exit - entry) * qty * sign(side)``,
-    clear current_side, and set ``status='closed'``. Strategy-level
-    aggregates ``pnl_realized`` / ``pnl_unrealized`` are recomputed from
-    the per-leg numbers so the Live P&L card has real data to render.
+    Entry fills set ``leg.entry_avg`` and bump ``status='open'``. A new
+    entry from a flat leg starts ``trade_realized_pnl`` at zero. Exit
+    fills add realized P&L for the filled quantity only. A partial exit
+    leaves the remaining quantity open. A full exit clears current_side.
+    Strategy-level aggregates ``pnl_realized`` / ``pnl_unrealized`` are
+    recomputed from the per-leg numbers so the Live P&L card has real
+    data to render.
     """
     state = await state_module.get_run_state(run_id)
     if state is None:
@@ -2084,10 +2086,15 @@ async def _apply_fill_to_state(
         leg = {"leg_id": leg_id, "status": "open"}
         legs[key] = leg
 
+    from backend.strategy.pnl_book import apply_leg_execution
+
     if order_kind == "entry":
-        leg["entry_avg"] = avg_fill_price
-        leg["qty"] = filled_qty
-        leg["status"] = "open"
+        apply_leg_execution(
+            leg,
+            order_kind="entry",
+            avg_fill_price=avg_fill_price,
+            filled_qty=filled_qty,
+        )
         # For signal-mode legs the current_side has already been set by
         # enter_leg before the dispatch; for batch-mode legs we look at
         # the per-leg config's 'position' (B/S) to derive the side.
@@ -2101,17 +2108,12 @@ async def _apply_fill_to_state(
             elif cfg and cfg.get("position") == "B":
                 leg["current_side"] = "long"
     else:
-        # Any non-entry kind is treated as an exit for P&L purposes.
-        entry_avg = leg.get("entry_avg")
-        side = leg.get("current_side")
-        if entry_avg is not None and side in ("long", "short"):
-            sign = 1 if side == "long" else -1
-            realized = (float(avg_fill_price) - float(entry_avg)) * filled_qty * sign
-            leg["realized_pnl"] = float(leg.get("realized_pnl") or 0.0) + realized
-        leg["exit_avg"] = avg_fill_price
-        leg["status"] = "closed"
-        leg["current_side"] = None
-        leg["mtm"] = 0.0  # closed legs contribute 0 to unrealized
+        apply_leg_execution(
+            leg,
+            order_kind=order_kind,
+            avg_fill_price=avg_fill_price,
+            filled_qty=filled_qty,
+        )
 
     # Recompute strategy-level aggregates.
     realized_total = 0.0

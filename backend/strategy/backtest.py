@@ -553,6 +553,17 @@ class BacktestContext(IndicatorMixin):
     broker: Optional[str] = None
     auth_token: Optional[str] = None
     config: Optional[dict[str, Any]] = None
+    fills: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def fills_inline(self) -> bool:
+        return True
+
+    def fill_events(self) -> list[dict[str, Any]]:
+        return list(self.fills)
+
+    def pending_orders(self) -> list[dict[str, Any]]:
+        return []
 
     @property
     def entry_hhmm(self) -> int:
@@ -968,9 +979,10 @@ class BacktestContext(IndicatorMixin):
             )
             self.net[key] = new_qty
             self.open_trade = {
-                "symbol": symbol, "exchange": exchange, "qty": qty,
-                "entry_price": fill_px, "entry_ts": int(fill_ts),
+                "symbol": symbol, "exchange": exchange, "qty": new_qty,
+                "entry_price": self.avg_entry[key], "entry_ts": int(fill_ts),
             }
+            self._record_fill(action, symbol, exchange, qty, fill_px, fill_ts)
             self.log("fill BUY %s x%s @ %.2f (next %s open) cash=%.2f" % (
                 symbol, qty, fill_px, self.interval, self.cash,
             ))
@@ -981,11 +993,15 @@ class BacktestContext(IndicatorMixin):
         pnl = (fill_px - avg) * sold if prev >= 0 else (avg - fill_px) * sold
         self.cash += fill_px * sold
         self.net[key] = prev - sold if prev > 0 else prev + sold
-        if self.net.get(key, 0) == 0:
-            self.avg_entry.pop(key, None)
-        opened = self.open_trade or {}
+        self._record_fill(action, symbol, exchange, sold, fill_px, fill_ts)
+        opened = dict(self.open_trade or {})
         entry_px = float(opened.get("entry_price") or avg)
         hold_sec = int(fill_ts) - int(opened.get("entry_ts") or fill_ts)
+        if self.net.get(key, 0) == 0:
+            self.avg_entry.pop(key, None)
+            self.open_trade = None
+        elif self.open_trade is not None:
+            self.open_trade["qty"] = self.net[key]
         self.trades.append({
             "symbol": symbol, "exchange": exchange, "qty": sold,
             "entry_price": round(entry_px, 2), "exit_price": round(fill_px, 2),
@@ -997,10 +1013,25 @@ class BacktestContext(IndicatorMixin):
             "hold_minutes": round(hold_sec / 60.0, 1),
             "exit_reason": reason,
         })
-        self.open_trade = None
         self.log("fill SELL %s x%s @ %.2f  pnl=%.2f  cash=%.2f" % (
             symbol, sold, fill_px, pnl, self.cash,
         ))
+
+    def _record_fill(
+        self, action: str, symbol: str, exchange: str, qty: int, price: float, ts: float,
+    ) -> None:
+        self.fills.append({
+            "id": "%s-%s-%d" % (action, symbol, len(self.fills) + 1),
+            "order_id": None,
+            "trade_id": None,
+            "symbol": symbol,
+            "exchange": exchange,
+            "side": action,
+            "quantity": int(qty),
+            "fill_price": float(price),
+            "timestamp": ts,
+            "status": "complete",
+        })
 
     def _skip(self, reason: str, message: str) -> None:
         self.skips.append({

@@ -28,6 +28,7 @@ from typing import Any, Optional
 from backend.services.market_data_cache import get_ltp_value
 from backend.strategy.order_dispatch import dispatch_order
 from backend.strategy import python_market
+from backend.strategy import pnl_book
 from backend.strategy.talib_indicators import IndicatorMixin
 
 logger = logging.getLogger(__name__)
@@ -557,6 +558,28 @@ class StrategyContext(IndicatorMixin):
             return 0
         return int(live.net.get((str(exchange).upper(), str(symbol).upper()), 0))
 
+    @property
+    def fills_inline(self) -> bool:
+        return False
+
+    def fill_events(self) -> list[dict[str, Any]]:
+        live = _runs.get(self._run_id) if self._run_id is not None else None
+        if live is None:
+            return []
+        return list(live.fill_events)
+
+    def pending_orders(self) -> list[dict[str, Any]]:
+        live = _runs.get(self._run_id) if self._run_id is not None else None
+        if live is None:
+            return []
+        return [dict(row) for row in live.pending_orders]
+
+    def day_realized_pnl(self) -> float:
+        live = _runs.get(self._run_id) if self._run_id is not None else None
+        if live is None:
+            return 0.0
+        return float(live.pnl_realized)
+
     def log(self, message: str) -> None:
         self._logs.append(str(message))
         logger.info("strategy[%s]: %s", self.underlying, message)
@@ -596,6 +619,9 @@ class _LiveRun:
     pnl_realized: float = 0.0
     pnl_peak: float = 0.0
     pnl_trough: float = 0.0
+    pnl_state: dict[str, Any] = field(default_factory=pnl_book.new_pnl_state)
+    pending_orders: list[dict[str, Any]] = field(default_factory=list)
+    fill_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 _runs: dict[int, _LiveRun] = {}
@@ -649,8 +675,10 @@ def hhmm_from_time(value: Any) -> Optional[int]:
 
 def classify_log_phase(message: str) -> str:
     m = (message or "").lower()
-    if m.startswith("order ") or " accepted" in m or "rejected" in m:
+    if m.startswith("order "):
         return "execute"
+    if " rejected:" in m or m.startswith("no entry"):
+        return "skip"
     if "flatten" in m or m.startswith("exit ") or " exit " in m:
         return "exit"
     if "entry" in m or "highest-oi" in m:
@@ -788,28 +816,148 @@ def _publish_mtm(live: _LiveRun) -> None:
     })
 
 
-def _apply_fill(live: _LiveRun, *, exchange: str, symbol: str, action: str, qty: int) -> float | None:
-    """Update net qty / avg entry / realized P&L. Returns LTP used."""
-    key = (exchange, symbol)
-    ltp = get_ltp_value(symbol, exchange)
-    prev_qty = live.net.get(key, 0)
-    prev_avg = live.avg_entry.get(key, 0.0)
-    if action == "BUY":
-        new_qty = prev_qty + qty
-        if new_qty > 0 and ltp is not None:
-            if prev_qty > 0 and prev_avg:
-                live.avg_entry[key] = ((prev_avg * prev_qty) + float(ltp) * qty) / new_qty
-            else:
-                live.avg_entry[key] = float(ltp)
-        live.net[key] = new_qty
-    else:
-        sold = min(qty, max(prev_qty, 0))
-        if sold and prev_avg and ltp is not None:
-            live.pnl_realized += (float(ltp) - prev_avg) * sold
-        live.net[key] = prev_qty - qty
-        if live.net.get(key, 0) == 0:
-            live.avg_entry.pop(key, None)
-    return ltp
+def _sync_book(live: _LiveRun) -> None:
+    """Mirror fill-book positions onto the qty map ``ctx.position`` reads."""
+    live.net.clear()
+    live.avg_entry.clear()
+    for key, pos in (live.pnl_state.get("positions") or {}).items():
+        qty = int(pos.get("qty") or 0)
+        if not qty:
+            continue
+        live.net[key] = qty
+        if float(pos.get("avg_entry") or 0.0) > 0:
+            live.avg_entry[key] = float(pos["avg_entry"])
+    live.pnl_realized = float(live.pnl_state.get("day_realized") or 0.0)
+
+
+def _remember_fill(live: _LiveRun, order_row: Any, result: dict[str, Any], action: str) -> None:
+    if not result.get("applied") or not result.get("fill_qty") or not result.get("fill_price"):
+        return
+    order_id = order_row.broker_order_id or str(order_row.id)
+    booked = int(order_row.filled_qty or result["fill_qty"])
+    live.fill_events.append({
+        "id": "%s:%s" % (order_id, booked),
+        "order_id": order_id,
+        "trade_id": None,
+        "symbol": order_row.symbol,
+        "exchange": order_row.exchange,
+        "side": action,
+        "quantity": int(result["fill_qty"]),
+        "fill_price": float(result["fill_price"]),
+        "timestamp": None,
+        "status": order_row.status,
+    })
+    if len(live.fill_events) > 200:
+        del live.fill_events[:-200]
+
+
+def _absorb_order(live: _LiveRun, order_row: Any, action: str) -> dict[str, Any]:
+    """Book a reconciled order. Quotes and unfilled accepts do not move P&L."""
+    avg = None
+    if order_row.avg_fill_price is not None:
+        try:
+            avg = float(order_row.avg_fill_price)
+        except (TypeError, ValueError):
+            avg = None
+    result = pnl_book.apply_fill(live.pnl_state, {
+        "order_id": order_row.broker_order_id or str(order_row.id),
+        "exchange": order_row.exchange,
+        "symbol": order_row.symbol,
+        "action": action,
+        "status": order_row.status,
+        "filled_qty": int(order_row.filled_qty or 0),
+        "avg_fill_price": avg,
+    })
+    _sync_book(live)
+    _remember_fill(live, order_row, result, action)
+    return result
+
+
+def _log_order_result(logs: list[str], order_row: Any, result: dict[str, Any], kind: str, action: str, requested_qty: int) -> None:
+    symbol = order_row.symbol
+    if not result.get("applied"):
+        if result.get("reason") == "already_booked":
+            return
+        if result.get("reason") in ("rejected", "cancelled"):
+            logs.append(
+                "order %s %s %s %s MARKET %s — no position change"
+                % (kind, action, requested_qty, symbol, result["reason"])
+            )
+            return
+        logs.append(
+            "order %s %s %s %s MARKET accepted, not filled (status=%s) — no position change"
+            % (kind, action, requested_qty, symbol, order_row.status or "open")
+        )
+        return
+    logs.append(
+        "order %s %s filled %d of %s @ %.2f"
+        % (kind, action, int(result["fill_qty"]), symbol, float(result["fill_price"]))
+    )
+    if result.get("closed"):
+        logs.append(
+            "position closed  trade P&L %.2f  day P&L %.2f"
+            % (result["trade_realized"], result["day_realized"])
+        )
+    elif result.get("partial"):
+        logs.append(
+            "partial exit %d @ %.2f  trade P&L %.2f  remaining %d"
+            % (
+                int(result["fill_qty"]),
+                float(result["fill_price"]),
+                result["trade_realized"],
+                int(result["qty_after"]),
+            )
+        )
+
+
+async def _reconcile_strategy_order(db: Any, live: _LiveRun, order_row: Any) -> None:
+    from backend.strategy.engine import reconcile_order_fill
+
+    await reconcile_order_fill(
+        db,
+        order_row=order_row,
+        mode=live.mode,
+        user_id=live.user_id,
+        broker=live.broker,
+        auth_token=live.auth_token,
+    )
+
+
+async def _poll_pending_orders(db: Any, live: _LiveRun, logs: list[str]) -> None:
+    from backend.models.strategy_module import SmStrategyOrder
+
+    still: list[dict[str, Any]] = []
+    for item in list(live.pending_orders):
+        row = await db.get(SmStrategyOrder, item.get("id"))
+        if row is None:
+            continue
+        await _reconcile_strategy_order(db, live, row)
+        await db.refresh(row)
+        result = _absorb_order(live, row, str(row.action or item.get("action") or ""))
+        if result.get("applied") or result.get("reason") in ("rejected", "cancelled"):
+            _log_order_result(
+                logs, row, result,
+                str(item.get("kind") or "exit"),
+                str(row.action or ""),
+                int(item.get("qty") or row.qty or 0),
+            )
+        if (row.status or "") in ("open", "trigger_pending"):
+            still.append(item)
+    live.pending_orders = still
+
+
+def _track_pending(live: _LiveRun, order_row: Any, kind: str) -> None:
+    live.pending_orders = [row for row in live.pending_orders if row.get("id") != order_row.id]
+    if (order_row.status or "") in ("open", "trigger_pending"):
+        live.pending_orders.append({
+            "id": order_row.id,
+            "broker_order_id": order_row.broker_order_id,
+            "symbol": order_row.symbol,
+            "exchange": order_row.exchange,
+            "action": order_row.action,
+            "kind": kind,
+            "qty": int(order_row.qty or 0),
+        })
 
 
 def _annotate_running_pnl(live: _LiveRun, logs: list[str]) -> None:
@@ -822,9 +970,13 @@ def _annotate_running_pnl(live: _LiveRun, logs: list[str]) -> None:
     label = ", ".join(
         "%s x%s" % (row.get("symbol"), row.get("qty")) for row in legs
     ) or "position"
+    trade_open = 0.0
+    for pos in (live.pnl_state.get("positions") or {}).values():
+        if int(pos.get("qty") or 0):
+            trade_open += float(pos.get("trade_realized") or 0.0)
     logs.append(
-        "running P&L %s  unrealized=%.2f realized=%.2f total=%.2f"
-        % (label, snap["mtm_unrealized"], snap["mtm_realized"], snap["mtm_total"])
+        "running P&L %s  unrealized=%.2f trade_realized=%.2f day_realized=%.2f"
+        % (label, snap["mtm_unrealized"], trade_open, snap["mtm_realized"])
     )
 
 
@@ -965,12 +1117,14 @@ async def _flush(run_id: int) -> dict[str, Any]:
 
     orders = list(ctx._pending_orders)
     ctx._pending_orders.clear()
-    if not orders:
+    if not orders and not live.pending_orders:
         _annotate_running_pnl(live, logs)
         _publish_logs(live.strategy_id, logs)
         return {"orders": placed, "subs": subs, "logs": logs}
 
     async with async_session() as db:
+        if live.pending_orders:
+            await _poll_pending_orders(db, live, logs)
         for order_data in orders:
             order_data = {**order_data, "strategy": live.strategy_name}
             qty = int(order_data["quantity"])
@@ -991,7 +1145,7 @@ async def _flush(run_id: int) -> dict[str, Any]:
                 config=live.config,
             )
             broker_order_id = response.get("orderid") if isinstance(response, dict) else None
-            await repo.record_order(
+            order_row = await repo.record_order(
                 db,
                 run_id=run_id,
                 leg_id=1,
@@ -1005,43 +1159,30 @@ async def _flush(run_id: int) -> dict[str, Any]:
                 status="open" if ok else "rejected",
                 reject_reason=None if ok else (response.get("message") if isinstance(response, dict) else "rejected"),
             )
-            fill_ltp = None
-            if ok:
-                fill_ltp = _apply_fill(
-                    live,
-                    exchange=order_data["exchange"],
-                    symbol=order_data["symbol"],
-                    action=action,
-                    qty=qty,
-                )
             msg = None if ok else (
                 response.get("message") if isinstance(response, dict) else "rejected"
             )
+            if ok:
+                await _reconcile_strategy_order(db, live, order_row)
+                await db.refresh(order_row)
+                result = _absorb_order(live, order_row, action)
+                _log_order_result(logs, order_row, result, kind, action, qty)
+                _track_pending(live, order_row, kind)
+                placed_status = "filled" if result.get("applied") else "accepted"
+            else:
+                placed_status = "rejected"
+                logs.append(
+                    "order %s %s %s %s MARKET rejected: %s"
+                    % (kind, action, qty, order_data["symbol"], msg or "rejected")
+                )
             placed.append({
                 "symbol": order_data["symbol"],
                 "exchange": order_data["exchange"],
                 "action": action,
                 "qty": qty,
-                "status": "ok" if ok else "rejected",
+                "status": placed_status,
                 "message": msg,
             })
-            if ok:
-                px = (" @ ~%.2f" % fill_ltp) if fill_ltp is not None else ""
-                oid = (" id=%s" % broker_order_id) if broker_order_id else ""
-                logs.append(
-                    "order %s %s %s %s MARKET accepted%s%s"
-                    % (kind, action, qty, order_data["symbol"], px, oid)
-                )
-                if kind == "exit":
-                    logs.append(
-                        "position closed  realized P&L %.2f"
-                        % live.pnl_realized
-                    )
-            else:
-                logs.append(
-                    "order %s %s %s %s MARKET rejected: %s"
-                    % (kind, action, qty, order_data["symbol"], msg or "rejected")
-                )
         await db.commit()
 
     _annotate_running_pnl(live, logs)
