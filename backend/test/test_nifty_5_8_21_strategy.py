@@ -40,6 +40,8 @@ def _snap(**overrides):
         "cross_side": "CE",
         "cross_age": 0,
         "atr": 10.0,
+        "adx": 25.0,
+        "bar_index": 100,
         "vwap": 104.0,
         "signal_key": "NIFTY|1000|%s",
         "setup_key": "NIFTY|900|%s",
@@ -49,7 +51,7 @@ def _snap(**overrides):
 
 
 def _pe(**overrides):
-    return _snap(
+    base = dict(
         open=100.0,
         high=101.0,
         low=90.0,
@@ -64,8 +66,9 @@ def _pe(**overrides):
         ema21_prev=104.0,
         cross_side="PE",
         vwap=96.0,
-        **overrides,
     )
+    base.update(overrides)
+    return _snap(**base)
 
 
 class _Ctx:
@@ -177,53 +180,62 @@ def test_0920_bearish_crossover_does_not_trade():
     assert result["blocked"] == "session_time"
 
 
-def test_opening_range_blocks_ce_below_high():
+def test_opening_range_is_a_bonus_not_a_hard_block():
     result = Strategy().decide(_snap(close=99.0, open=98.0, high=100.0, low=97.0, vwap=97.0))
-    assert result["side"] is None
     assert result["checks"]["opening_range_break"] is False
+    assert result["side"] == "CE"
+    assert result["mode"] == "crossover"
 
 
 def test_full_bullish_setup_buys_ce():
-    assert Strategy().decide(_snap())["side"] == "CE"
+    result = Strategy().decide(_snap())
+    assert result["side"] == "CE"
+    assert result["mode"] == "crossover"
 
 
 def test_full_bearish_setup_buys_pe():
-    assert Strategy().decide(_pe())["side"] == "PE"
+    result = Strategy().decide(_pe())
+    assert result["side"] == "PE"
+    assert result["mode"] == "crossover"
 
 
-def test_small_ema_separation_blocks():
+def test_tiny_ema_gap_loses_separation_point():
     result = Strategy().decide(_snap(
         ema5=100.20, ema8=100.10, ema21=100.00,
         ema5_prev=100.10, ema8_prev=100.05, ema21_prev=99.90,
         close=100.30, open=100.15, high=100.40, low=100.10,
         vwap=100.0, opening_range_high=100.0,
     ))
-    assert result["side"] is None
     assert result["checks"]["ema_separation"] is False
+    assert result["side"] == "CE"
 
 
-def test_flat_ema21_blocks():
+def test_flat_ema21_does_not_block():
     result = Strategy().decide(_snap(ema21=100.0, ema21_prev=100.0))
-    assert result["side"] is None
-    assert result["checks"]["ema_slope"] is False
+    assert result["checks"]["ema_slope"] is True
+    assert result["side"] == "CE"
 
 
-def test_vwap_blocks_ce_below_vwap():
+def test_vwap_is_a_score_point_not_a_hard_block():
     result = Strategy().decide(_snap(close=103.0, open=101.0, high=104.0, low=100.5, vwap=104.0))
-    assert result["side"] is None
     assert result["checks"]["vwap"] is False
+    assert result["side"] == "CE"
 
 
-def test_weak_candle_blocks():
+def test_moderate_candle_can_still_qualify():
     result = Strategy().decide(_snap(open=109.8, close=110.0, high=115.0, low=100.0))
-    assert result["side"] is None
-    assert result["checks"]["candle_strength"] is False
+    assert result["checks"]["candle_strength"] is True
+    assert result["side"] == "CE"
 
 
 def test_extension_blocks_chase():
     result = Strategy().decide(_snap(close=120.0, open=112.0, high=121.0, low=111.0))
     assert result["side"] is None
     assert result["checks"]["extension"] is False
+    assert result["checks"]["extension_ok"] is False
+    text = Strategy()._format_rejection(result)
+    assert "extension_ratio=" in text
+    assert "1.00" in text
 
 
 def test_stop_loss_arms_cooldown():
@@ -239,13 +251,13 @@ def test_stop_loss_arms_cooldown():
     assert ("SELL", strategy.opt["symbol"], "NFO", 390) in ctx.orders
 
 
-def test_target_sells_half():
+def test_target_sells_half_and_keeps_runner():
     strategy = _armed(Strategy())
     ctx = _Ctx()
     symbol = strategy.opt["symbol"]
     ctx.pos[("NFO", symbol)] = 260
-    ctx.prices[("NFO", symbol)] = 110.0
-    ctx.sell_px = 110.0
+    ctx.prices[("NFO", symbol)] = 115.0
+    ctx.sell_px = 115.0
     assert strategy._exit_points_target(ctx) is True
     assert ("SELL", symbol, "NFO", 130) in ctx.orders
     assert strategy.phase == "RUNNER"
@@ -353,3 +365,143 @@ def test_disabled_slope_filter_allows_flat_ema21():
     strategy = Strategy()
     strategy.ENABLE_EMA_SLOPE_FILTER = False
     assert strategy.decide(_snap(ema21=100.0, ema21_prev=100.0))["side"] == "CE"
+
+
+def _pe_continuation(**overrides):
+    base = dict(
+        cross_side=None,
+        cross_age=None,
+        adx=24.0,
+        open=96.0,
+        high=97.2,
+        low=91.0,
+        close=92.0,
+        prev_low=93.0,
+        opening_range_low=90.0,
+    )
+    base.update(overrides)
+    return _pe(**base)
+
+
+def test_crossover_stays_valid_through_four_bars():
+    result = Strategy().decide(_snap(cross_age=4))
+    assert result["side"] == "CE"
+    assert result["mode"] == "crossover"
+
+
+def test_expired_crossover_can_enter_as_continuation():
+    result = Strategy().decide(_snap(cross_age=6, prev_high=109.0))
+    assert result["side"] == "CE"
+    assert result["mode"] == "continuation"
+    text = Strategy()._format_report(_snap(cross_age=6, prev_high=109.0), result)
+    assert "CONTINUATION ENTRY APPROVED" in text
+    assert "no fresh EMA5/EMA8 crossover inside 2 bars" not in text
+
+
+def test_crossover_does_not_require_a_breakout_trigger():
+    result = Strategy().decide(_snap(low=109.0, open=109.2, close=110.0, high=112.0))
+    assert result["checks"]["continuation_trigger"] is False
+    assert result["side"] == "CE"
+    assert result["mode"] == "crossover"
+
+
+def test_pe_continuation_breakout_without_fresh_cross():
+    result = Strategy().decide(_pe_continuation())
+    assert result["side"] == "PE"
+    assert result["mode"] == "continuation"
+    assert result["score"] >= 7
+    assert result["checks"]["opening_range_break"] is False
+
+
+def test_pe_pullback_rejection_is_a_continuation_trigger():
+    result = Strategy().decide(_pe(
+        cross_side=None,
+        cross_age=None,
+        adx=22.0,
+        open=96.0,
+        close=93.0,
+        high=97.0,
+        low=92.5,
+        prev_low=92.0,
+        opening_range_low=90.0,
+    ))
+    assert result["trigger_kind"] == "pullback"
+    assert result["side"] == "PE"
+    assert result["mode"] == "continuation"
+
+
+def test_overextended_continuation_waits_for_pullback():
+    result = Strategy().decide(_pe(
+        cross_side=None,
+        cross_age=None,
+        adx=28.0,
+        open=90.0,
+        close=80.0,
+        high=91.0,
+        low=79.0,
+        prev_low=85.0,
+        vwap=100.0,
+    ))
+    assert result["side"] is None
+    text = Strategy()._format_rejection(result)
+    assert "extension_ratio=" in text
+    assert "extension_limit=1.00" in text
+    assert "wait for a pullback" in text
+
+
+def test_choppy_adx_blocks_continuation():
+    result = Strategy().decide(_pe_continuation(adx=14.0))
+    assert result["side"] is None
+    text = Strategy()._format_rejection(result)
+    assert "score=" in text
+    assert "ADX" in text
+    assert "choppy" in text
+    assert "missing:" in text
+
+
+def test_two_continuations_then_cooldown_blocks_the_third():
+    strategy = Strategy()
+    first = strategy.decide(_pe_continuation(bar_index=10, signal_key="NIFTY|a|%s"))
+    assert first["side"] == "PE"
+    assert first["mode"] == "continuation"
+    cooled = strategy.decide(_pe_continuation(bar_index=11, signal_key="NIFTY|b|%s"))
+    assert cooled["side"] is None
+    assert "cooldown" in strategy._format_rejection(cooled)
+    second = strategy.decide(_pe_continuation(bar_index=12, signal_key="NIFTY|c|%s"))
+    assert second["side"] == "PE"
+    assert second["mode"] == "continuation"
+    third = strategy.decide(_pe_continuation(bar_index=14, signal_key="NIFTY|d|%s"))
+    assert third["side"] is None
+    assert "continuation_entries=2/2" in strategy._format_rejection(third)
+
+
+def test_trend_change_resets_continuation_count():
+    strategy = Strategy()
+    assert strategy.decide(_pe_continuation(bar_index=10, signal_key="NIFTY|a|%s"))["side"] == "PE"
+    assert strategy.decide(_snap(bar_index=20, signal_key="NIFTY|b|%s"))["side"] == "CE"
+    again = strategy.decide(_pe_continuation(bar_index=30, signal_key="NIFTY|c|%s"))
+    assert again["side"] == "PE"
+    assert again["mode"] == "continuation"
+
+
+def test_rejection_explains_a_missing_trend():
+    result = Strategy().decide(_snap(
+        cross_side=None,
+        cross_age=None,
+        ema5=100.0,
+        ema8=100.0,
+        ema21=100.0,
+        ema5_prev=100.0,
+        ema8_prev=100.0,
+        ema21_prev=100.0,
+        adx=12.0,
+        close=100.0,
+        open=100.2,
+    ))
+    assert result["side"] is None
+    text = Strategy()._format_rejection(result)
+    assert "no bullish trend" in text
+    assert "EMA5=" in text
+    assert "EMA8=" in text
+    assert "EMA21=" in text
+    assert text != "SETUP rejected: no fresh EMA5/EMA8 crossover inside 2 bars"

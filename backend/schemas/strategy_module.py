@@ -160,7 +160,9 @@ _UNIVERSE_TAB = Literal["weekly_monthly", "monthly_only", "stocks_fno", "mcx"]
 _PRODUCT = Literal["NRML", "MIS", "CNC"]
 _PRICETYPE = Literal["MARKET", "LIMIT"]
 _STRATEGY_KIND = Literal["batch", "signal", "code"]
-_SOURCE_CODE_MAX = 64_000
+# Python strategies such as the NIFTY EMA script are larger than 64k.
+# The column is TEXT, so the cap only guards the request body.
+_SOURCE_CODE_MAX = 256_000
 _DIRECTION = Literal["long_only", "short_only", "both"]
 
 # MCX commodity contracts are monthly-only (verified from symtoken: every
