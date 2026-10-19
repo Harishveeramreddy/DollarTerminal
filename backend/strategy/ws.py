@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import select
@@ -136,8 +136,10 @@ async def _build_snapshot(strategy: SmStrategy) -> dict:
         peak = float(last_run.pnl_peak) if last_run.pnl_peak is not None else 0.0
         trough = float(last_run.pnl_trough) if last_run.pnl_trough is not None else 0.0
 
+    runtime_logs: list[dict[str, Any]] = []
     if (getattr(strategy, "strategy_kind", "batch") or "batch") == "code":
         from backend.strategy import python_runner
+        runtime_logs = python_runner.recent_logs(strategy.id)
         overlay = python_runner.mtm_snapshot(strategy.id)
         if overlay:
             mtm_realized = overlay["mtm_realized"]
@@ -162,6 +164,7 @@ async def _build_snapshot(strategy: SmStrategy) -> dict:
         "peak": peak if peak is not None else 0.0,
         "trough": trough if trough is not None else 0.0,
         "legs": legs_payload,
+        "logs": runtime_logs,
     }
 
 

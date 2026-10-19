@@ -211,6 +211,15 @@ export function StrategyLogsTab({
     enabled: strategy.strategy_kind === "code",
     refetchInterval: strategy.status === "running" ? 8_000 : false,
   });
+  const statusRef = useRef(strategy.status);
+  useEffect(() => {
+    const previous = statusRef.current;
+    statusRef.current = strategy.status;
+    if (strategy.strategy_kind !== "code" || previous === strategy.status) return;
+    if (strategy.status === "running" || previous === "running") {
+      void monitorQuery.refetch();
+    }
+  }, [strategy.status, strategy.strategy_kind, monitorQuery]);
   const logs = useMemo(
     () => mergeLogs(monitorQuery.data?.logs ?? [], wsLogs),
     [monitorQuery.data?.logs, wsLogs],

@@ -42,6 +42,7 @@ export interface StrategySnapshot {
   peak: number;
   trough: number;
   legs: Array<Record<string, unknown>>;
+  logs?: Array<Pick<StrategyWsLog, "ts_ist" | "phase" | "message">>;
 }
 
 export interface StrategyDelta {
@@ -179,6 +180,22 @@ export function useStrategyWebSocket(
         const snap = msg as unknown as StrategySnapshot;
         setSnapshot(snap);
         setLiveState(snap);
+        const seeded = Array.isArray(snap.logs) ? snap.logs : [];
+        if (seeded.length) {
+          setLogs((prev) => {
+            const key = (line: { ts_ist: string; phase: string; message: string }) =>
+              `${line.ts_ist}|${line.phase}|${line.message}`;
+            const fromBuffer = seeded.map((line) => ({
+              type: "log" as const,
+              ts_ist: line.ts_ist,
+              phase: line.phase,
+              message: line.message,
+            }));
+            const seen = new Set(fromBuffer.map(key));
+            const tail = prev.filter((line) => !seen.has(key(line)));
+            return [...fromBuffer, ...tail].slice(-500);
+          });
+        }
         retryRef.current = 0;
       } else if (type === "delta") {
         const delta = msg as unknown as StrategyDelta;

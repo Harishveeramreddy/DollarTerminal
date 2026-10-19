@@ -1073,8 +1073,12 @@ async def _call_hook(instance: Any, name: str, *args: Any) -> None:
         result = fn(*args)
         if asyncio.iscoroutine(result):
             await asyncio.wait_for(result, timeout=2.0)
-    except Exception:
+    except Exception as exc:
         logger.exception("Strategy hook %s raised", name)
+        ctx = args[0] if args else None
+        log = getattr(ctx, "log", None)
+        if callable(log) and name in ("on_start", "on_tick", "on_stop"):
+            log("%s failed: %s" % (name, exc))
 
 
 async def _flush(run_id: int) -> dict[str, Any]:
