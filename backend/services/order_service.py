@@ -20,6 +20,19 @@ logger = logging.getLogger(__name__)
 REQUIRED_ORDER_FIELDS = ["symbol", "exchange", "action", "quantity", "pricetype", "product"]
 
 
+def _http_status(res: Any) -> int | None:
+    """Read HTTP status from httpx/requests responses (status_code) or OpenAlgo-style objects (status)."""
+    if res is None:
+        return None
+    code = getattr(res, "status_code", None)
+    if code is None:
+        code = getattr(res, "status", None)
+    try:
+        return int(code) if code is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _import_broker_module(broker_name: str):
     """Dynamically import the broker-specific order API module."""
     try:
@@ -92,16 +105,25 @@ def place_order_with_auth(
         logger.exception("Error in broker_module.place_order_api: %s", e)
         return False, {"status": "error", "message": "Failed to place order due to internal error"}, 500
 
-    if res and res.status == 200:
+    http_status = _http_status(res)
+    if http_status in (200, 201) and order_id:
         return True, {"status": "success", "orderid": order_id}, 200
-    else:
-        message = (
-            response_data.get("message", "Failed to place order")
-            if isinstance(response_data, dict)
-            else "Failed to place order"
-        )
-        status = res.status if res and res.status != 200 else 500
-        return False, {"status": "error", "message": message}, status
+
+    message = (
+        response_data.get("message")
+        or response_data.get("errors")
+        or "Failed to place order"
+        if isinstance(response_data, dict)
+        else "Failed to place order"
+    )
+    logger.error(
+        "Live order rejected by %s (HTTP %s, order_id=%s): %s",
+        broker,
+        http_status,
+        order_id,
+        response_data,
+    )
+    return False, {"status": "error", "message": message}, http_status or 500
 
 
 def place_order(

@@ -25,6 +25,9 @@ from backend.utils.httpx_client import get_httpx_client
 
 logger = logging.getLogger(__name__)
 
+_API_BASE = "https://api.upstox.com"
+_HFT_BASE = "https://api-hft.upstox.com"
+
 
 def get_api_response(endpoint: str, auth: str, method: str = "GET", payload: str = "") -> dict:
     """Send request to Upstox API and return JSON response."""
@@ -36,7 +39,7 @@ def get_api_response(endpoint: str, auth: str, method: str = "GET", payload: str
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        url = f"https://api.upstox.com{endpoint}"
+        url = f"{_API_BASE}{endpoint}"
 
         if method == "GET":
             response = client.get(url, headers=headers)
@@ -164,50 +167,78 @@ def get_open_position(tradingsymbol, exchange, product, auth):
         return "0"
 
 
+def _hft_headers(auth: str) -> dict:
+    return {
+        "Authorization": f"Bearer {auth}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def _attach_status(response):
+    response.status = response.status_code
+    return response
+
+
+def _parse_error_body(response) -> dict:
+    try:
+        return response.json()
+    except json.JSONDecodeError:
+        return {"status": "error", "message": response.text}
+
+
+def _first_order_id(response_data: dict) -> str | None:
+    """V3 returns data.order_ids[]; V2 returned data.order_id."""
+    payload = response_data.get("data") if isinstance(response_data, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    order_ids = payload.get("order_ids")
+    if isinstance(order_ids, list) and order_ids:
+        return str(order_ids[0])
+    order_id = payload.get("order_id")
+    return str(order_id) if order_id else None
+
+
 def place_order_api(data: dict, auth: str) -> tuple:
-    """Place an order via Upstox API. Returns (response, response_data, order_id)."""
+    """Place an order via Upstox Place Order V3 (HFT). Returns (response, response_data, order_id)."""
     logger.info("Placing order with data: %s", data)
     try:
         token = _get_token(data["symbol"], data["exchange"])
         if not token:
             return None, {"status": "error", "message": "Instrument token not found"}, None
 
-        newdata = transform_data(data, token)
-        payload = json.dumps({
-            "quantity": newdata["quantity"],
-            "product": newdata.get("product", "I"),
-            "validity": newdata.get("validity", "DAY"),
-            "price": newdata.get("price", "0"),
-            "tag": newdata.get("tag", "string"),
-            "instrument_token": newdata["instrument_token"],
-            "order_type": newdata.get("order_type", "MARKET"),
-            "transaction_type": newdata["transaction_type"],
-            "disclosed_quantity": newdata.get("disclosed_quantity", "0"),
-            "trigger_price": newdata.get("trigger_price", "0"),
-            "is_amo": newdata.get("is_amo", False),
-        })
-
+        payload = transform_data(data, token)
         client = get_httpx_client()
-        headers = {
-            "Authorization": f"Bearer {auth}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
         response = client.post(
-            "https://api.upstox.com/v2/order/place", headers=headers, content=payload
+            f"{_HFT_BASE}/v3/order/place",
+            headers=_hft_headers(auth),
+            json=payload,
         )
         response.raise_for_status()
-        response.status = response.status_code
+        _attach_status(response)
 
         response_data = response.json()
         if response_data.get("status") == "success":
-            order_id = response_data.get("data", {}).get("order_id")
+            order_id = _first_order_id(response_data)
+            logger.info(
+                "Upstox V3 place_order ok order_id=%s latency=%s payload=%s",
+                order_id,
+                (response_data.get("metadata") or {}).get("latency"),
+                payload,
+            )
             return response, response_data, order_id
-        else:
-            return response, response_data, None
+        logger.error("Upstox V3 place_order unsuccessful: %s", response_data)
+        return response, response_data, None
 
     except httpx.HTTPStatusError as e:
-        return e.response, e.response.json(), None
+        _attach_status(e.response)
+        error_body = _parse_error_body(e.response)
+        logger.error(
+            "Upstox place_order HTTP %s: %s",
+            e.response.status_code,
+            error_body,
+        )
+        return e.response, error_body, None
     except Exception as e:
         logger.error("Unexpected error in place_order_api: %s", e)
         return None, {"status": "error", "message": str(e)}, None
@@ -264,34 +295,58 @@ def _extract_error_message(response_data: dict, fallback: str) -> str:
 
 
 def cancel_order(orderid: str, auth: str) -> tuple[dict, int]:
-    """Cancel a specific order by its ID."""
+    """Cancel a specific order by its ID via Cancel Order V3."""
     try:
-        response_data = get_api_response(
-            f"/v2/order/cancel?order_id={orderid}", auth, method="DELETE"
+        client = get_httpx_client()
+        response = client.delete(
+            f"{_HFT_BASE}/v3/order/cancel",
+            headers=_hft_headers(auth),
+            params={"order_id": orderid},
         )
+        response.raise_for_status()
+        response_data = response.json()
         if response_data.get("status") == "success":
             canceled_id = response_data.get("data", {}).get("order_id")
             return {"status": "success", "orderid": canceled_id}, 200
-        else:
-            return {"status": "error", "message": _extract_error_message(response_data, "Failed to cancel order")}, 400
-
+        return {
+            "status": "error",
+            "message": _extract_error_message(response_data, "Failed to cancel order"),
+        }, 400
+    except httpx.HTTPStatusError as e:
+        error_body = _parse_error_body(e.response)
+        return {
+            "status": "error",
+            "message": _extract_error_message(error_body, "Failed to cancel order"),
+        }, e.response.status_code
     except Exception as e:
         return {"status": "error", "message": str(e)}, 500
 
 
 def modify_order(data: dict, auth: str) -> tuple[dict, int]:
-    """Modify an existing order."""
+    """Modify an existing order via Modify Order V3."""
     try:
-        transformed = transform_modify_order_data(data)
-        payload = json.dumps(transformed)
-        response_data = get_api_response("/v2/order/modify", auth, method="PUT", payload=payload)
-
+        payload = transform_modify_order_data(data)
+        client = get_httpx_client()
+        response = client.put(
+            f"{_HFT_BASE}/v3/order/modify",
+            headers=_hft_headers(auth),
+            json=payload,
+        )
+        response.raise_for_status()
+        response_data = response.json()
         if response_data.get("status") == "success":
             modified_id = response_data.get("data", {}).get("order_id")
             return {"status": "success", "orderid": modified_id}, 200
-        else:
-            return {"status": "error", "message": _extract_error_message(response_data, "Failed to modify order")}, 400
-
+        return {
+            "status": "error",
+            "message": _extract_error_message(response_data, "Failed to modify order"),
+        }, 400
+    except httpx.HTTPStatusError as e:
+        error_body = _parse_error_body(e.response)
+        return {
+            "status": "error",
+            "message": _extract_error_message(error_body, "Failed to modify order"),
+        }, e.response.status_code
     except Exception as e:
         return {"status": "error", "message": str(e)}, 500
 
