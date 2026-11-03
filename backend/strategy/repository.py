@@ -593,6 +593,8 @@ async def record_order(
     tradebook caches refresh at the moment the row lands — replacing
     the 5-second polling loop the Detail page used to run.
     """
+    if reject_reason is not None and not isinstance(reject_reason, str):
+        reject_reason = str(reject_reason)
     row = SmStrategyOrder(
         run_id=run_id,
         leg_id=leg_id,

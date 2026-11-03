@@ -20,6 +20,26 @@ logger = logging.getLogger(__name__)
 REQUIRED_ORDER_FIELDS = ["symbol", "exchange", "action", "quantity", "pricetype", "product"]
 
 
+def _broker_error_message(response_data: Any) -> str:
+    """Flatten broker error bodies into a single string for logs and DB reject_reason."""
+    if isinstance(response_data, str) and response_data:
+        return response_data
+    if not isinstance(response_data, dict):
+        return "Failed to place order"
+    msg = response_data.get("message")
+    if isinstance(msg, str) and msg:
+        return msg
+    errors = response_data.get("errors")
+    if isinstance(errors, list) and errors:
+        first = errors[0]
+        if isinstance(first, dict):
+            return str(first.get("message") or first.get("errorCode") or first)
+        return str(first)
+    if errors:
+        return str(errors)
+    return "Failed to place order"
+
+
 def _http_status(res: Any) -> int | None:
     """Read HTTP status from httpx/requests responses (status_code) or OpenAlgo-style objects (status)."""
     if res is None:
@@ -109,13 +129,7 @@ def place_order_with_auth(
     if http_status in (200, 201) and order_id:
         return True, {"status": "success", "orderid": order_id}, 200
 
-    message = (
-        response_data.get("message")
-        or response_data.get("errors")
-        or "Failed to place order"
-        if isinstance(response_data, dict)
-        else "Failed to place order"
-    )
+    message = _broker_error_message(response_data)
     logger.error(
         "Live order rejected by %s (HTTP %s, order_id=%s): %s",
         broker,
