@@ -21,6 +21,8 @@ import {
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { toast } from "sonner";
 import { deleteStrategy, listStrategies } from "@/api/strategy_module";
+import { useAuth } from "@/contexts/AuthContext";
+import { canManageStrategies } from "@/lib/admin";
 import { UNIVERSE_TAB_LABELS, STRATEGY_KIND_LABELS, type StrategyStatus } from "@/types/strategy_module";
 import { cn } from "@/lib/utils";
 
@@ -67,6 +69,8 @@ function formatIst(iso: string): string {
 export default function StrategyList() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const manage = canManageStrategies(user);
   const [deleteTargetId, setDeleteTargetId] = useState<number | null>(null);
 
   const { data, isLoading, error } = useQuery({
@@ -103,7 +107,9 @@ export default function StrategyList() {
             opt-in with re-auth.
           </p>
         </div>
-        <Button onClick={() => navigate("/strategy/new")}>+ New strategy</Button>
+        {manage && (
+          <Button onClick={() => navigate("/strategy/new")}>+ New strategy</Button>
+        )}
       </div>
 
       <Card>
@@ -129,12 +135,14 @@ export default function StrategyList() {
               <p className="text-sm text-muted-foreground">
                 No strategies yet.
               </p>
-              <Button
-                variant="secondary"
-                onClick={() => navigate("/strategy/new")}
-              >
-                Create your first strategy
-              </Button>
+              {manage && (
+                <Button
+                  variant="secondary"
+                  onClick={() => navigate("/strategy/new")}
+                >
+                  Create your first strategy
+                </Button>
+              )}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -238,19 +246,21 @@ export default function StrategyList() {
                           >
                             Open
                           </Button>
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            disabled={r.status !== "stopped"}
-                            title={
-                              r.status !== "stopped"
-                                ? `Cannot delete while ${r.status}`
-                                : undefined
-                            }
-                            onClick={() => setDeleteTargetId(r.id)}
-                          >
-                            Delete
-                          </Button>
+                          {manage && (
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              disabled={r.status !== "stopped"}
+                              title={
+                                r.status !== "stopped"
+                                  ? `Cannot delete while ${r.status}`
+                                  : undefined
+                              }
+                              onClick={() => setDeleteTargetId(r.id)}
+                            >
+                              Delete
+                            </Button>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>

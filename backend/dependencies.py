@@ -98,6 +98,8 @@ async def get_current_user(
     user = result.scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
+    if user.is_active is False:
+        raise HTTPException(status_code=401, detail="Account is inactive")
 
     # Attach broker info from JWT to user object for convenience
     user._broker = payload.get("broker")

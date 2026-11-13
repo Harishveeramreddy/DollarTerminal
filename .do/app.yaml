@@ -1,0 +1,95 @@
+# DigitalOcean App Platform spec.
+# Pushing to digitalOcean deploys automatically (github.deploy_on_push).
+#
+# Create the app:
+#   doctl apps create --spec .do/app.yaml
+# Or Apps → Create App → GitHub repo; App Platform will pick up this file.
+#
+# Before the first deploy:
+#   1. Set github.repo to your GitHub owner/name
+#   2. In the App dashboard, set APP_SECRET_KEY and ENCRYPTION_PEPPER
+#      (Secrets). If you restore a Render dump, reuse that ENCRYPTION_PEPPER.
+# Keep instance_count at 1 so strategy schedulers and broker sockets do not
+# run twice.
+
+name: dollarbot
+region: blr
+alerts:
+  - rule: DEPLOYMENT_FAILED
+  - rule: DOMAIN_FAILED
+
+features:
+  - buildpack-stack=ubuntu-22
+
+ingress:
+  rules:
+    - component:
+        name: web
+      match:
+        path:
+          prefix: /
+
+databases:
+  - name: dollarbot-db
+    engine: PG
+    version: "16"
+    production: true
+  - name: dollarbot-redis
+    engine: REDIS
+    production: true
+
+services:
+  - name: web
+    dockerfile_path: Dockerfile
+    source_dir: /
+    http_port: 8080
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-2gb
+    github:
+      repo: Harishveeramreddy/DollarTerminal
+      branch: digitalOcean
+      deploy_on_push: true
+    health_check:
+      http_path: /health
+      initial_delay_seconds: 60
+      period_seconds: 10
+      timeout_seconds: 5
+      success_threshold: 1
+      failure_threshold: 6
+    envs:
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        value: ${dollarbot-db.DATABASE_URL}
+      - key: REDIS_URL
+        scope: RUN_TIME
+        value: ${dollarbot-redis.DATABASE_URL}
+      - key: FRONTEND_URL
+        scope: RUN_TIME
+        value: ${APP_URL}
+      - key: CORS_ORIGINS
+        scope: RUN_TIME
+        value: ${APP_URL}
+      - key: WEBSOCKET_URL
+        scope: RUN_TIME
+        value: /market-ws
+      - key: COOKIE_SECURE
+        scope: RUN_TIME
+        value: "true"
+      - key: FLASK_DEBUG
+        scope: RUN_TIME
+        value: "false"
+      - key: LOG_LEVEL
+        scope: RUN_TIME
+        value: INFO
+      - key: LOG_TO_FILE
+        scope: RUN_TIME
+        value: "false"
+      - key: LOG_COLORS
+        scope: RUN_TIME
+        value: "false"
+      - key: APP_SECRET_KEY
+        type: SECRET
+        scope: RUN_TIME
+      - key: ENCRYPTION_PEPPER
+        type: SECRET
+        scope: RUN_TIME

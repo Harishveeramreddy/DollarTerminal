@@ -119,6 +119,11 @@ def run_startup_migrations() -> None:
         _add_column_if_missing(
             engine, "sm_strategy", "last_backtest", "JSONB",
         )
+
+        _add_column_if_missing(
+            engine, "users", "is_active",
+            "BOOLEAN NOT NULL DEFAULT TRUE",
+        )
     except Exception:
         logger.exception("Startup schema migration failed")
     finally:

@@ -4,6 +4,7 @@ export interface UserInfo {
   is_admin: boolean;
   broker: string | null;
   broker_authenticated: boolean;
+  can_manage_strategies: boolean;
 }
 
 export interface SetupRequest {

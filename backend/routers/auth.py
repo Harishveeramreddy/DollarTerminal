@@ -53,6 +53,7 @@ async def setup(data: SetupRequest, request: Request, db: AsyncSession = Depends
         email=data.email,
         password_hash=hash_password(data.password),
         is_admin=True,
+        is_active=True,
     )
     db.add(user)
     await db.flush()  # Get user.id before committing
@@ -95,6 +96,7 @@ async def register(data: SetupRequest, request: Request, db: AsyncSession = Depe
         email=email,
         password_hash=hash_password(data.password),
         is_admin=False,
+        is_active=True,
     )
     db.add(user)
     try:
@@ -206,6 +208,18 @@ async def login(data: LoginRequest, request: Request, response: Response, db: As
         ))
         await db.commit()
         raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    if user.is_active is False:
+        db.add(LoginAttempt(
+            username=user.username,
+            ip_address=ip_address,
+            device_info=device_info,
+            status="failed",
+            login_type="password",
+            failure_reason="inactive",
+        ))
+        await db.commit()
+        raise HTTPException(status_code=403, detail="Account is inactive")
 
     # Rehash if needed
     if check_needs_rehash(user.password_hash):
@@ -342,10 +356,13 @@ async def me(user: User = Depends(get_current_user), db: AsyncSession = Depends(
         )
         broker_authenticated = result.scalar_one_or_none() is not None
 
+    from backend.admin_access import user_can_manage_strategies
+
     return UserInfo(
         username=user.username,
         email=user.email,
         is_admin=user.is_admin,
         broker=broker_name,
         broker_authenticated=broker_authenticated,
+        can_manage_strategies=await user_can_manage_strategies(user, db),
     )

@@ -20,3 +20,7 @@ TRADING_MODE_KEY = "trading_mode"
 TRADING_MODE_LIVE = "live"
 TRADING_MODE_SANDBOX = "sandbox"
 VALID_TRADING_MODES = (TRADING_MODE_LIVE, TRADING_MODE_SANDBOX)
+
+# When "false", non-admin users cannot add/edit/delete strategies or see
+# Logs / Setup. Platform admin (username harish) is never gated.
+STRATEGY_MANAGE_KEY = "non_admin_strategy_manage"

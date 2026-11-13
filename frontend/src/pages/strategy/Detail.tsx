@@ -31,6 +31,8 @@ import {
 } from "@/components/ui/dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { toast } from "sonner";
+import { useAuth } from "@/contexts/AuthContext";
+import { canManageStrategies } from "@/lib/admin";
 import {
   closeAll,
   closeLeg,
@@ -1735,6 +1737,8 @@ function EventsTab({
 
 function SetupTab({ strategy }: { strategy: Strategy }) {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const manage = canManageStrategies(user);
   const isStopped = strategy.status === "stopped";
   const sched = strategy.scheduler;
 
@@ -1748,15 +1752,17 @@ function SetupTab({ strategy }: { strategy: Strategy }) {
               Full configuration as last saved. Edit when stopped.
             </CardDescription>
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!isStopped}
-            title={!isStopped ? `Cannot edit while ${strategy.status}` : undefined}
-            onClick={() => navigate(`/strategy/${strategy.id}/edit`)}
-          >
-            Edit
-          </Button>
+          {manage && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!isStopped}
+              title={!isStopped ? `Cannot edit while ${strategy.status}` : undefined}
+              onClick={() => navigate(`/strategy/${strategy.id}/edit`)}
+            >
+              Edit
+            </Button>
+          )}
         </CardHeader>
         <CardContent className="space-y-3">
           <RiskRow label="Name" value={strategy.name} />
@@ -2423,10 +2429,12 @@ function WebhookTab({
   strategy,
   onRotate,
   rotating,
+  canRotate,
 }: {
   strategy: Strategy;
   onRotate: () => void;
   rotating: boolean;
+  canRotate: boolean;
 }) {
   const isSignal = strategy.strategy_kind === "signal";
   const sampleLegId = strategy.legs[0]?.id ?? 1;
@@ -2517,11 +2525,13 @@ function WebhookTab({
             </div>
           )}
 
-          <div className="flex justify-end">
-            <Button variant="outline" onClick={onRotate} disabled={rotating}>
-              {rotating ? "Rotating…" : "Rotate token"}
-            </Button>
-          </div>
+          {canRotate && (
+            <div className="flex justify-end">
+              <Button variant="outline" onClick={onRotate} disabled={rotating}>
+                {rotating ? "Rotating…" : "Rotate token"}
+              </Button>
+            </div>
+          )}
         </CardContent>
       </Card>
     </div>
@@ -2537,6 +2547,8 @@ export default function StrategyDetail() {
   const numId = Number(id);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const manage = canManageStrategies(user);
 
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmCloseAll, setConfirmCloseAll] = useState(false);
@@ -2919,25 +2931,29 @@ export default function StrategyDetail() {
               {disableLiveMutation.isPending ? "Disabling…" : "Disable LIVE"}
             </Button>
           )}
-          <Button
-            variant="outline"
-            disabled={!isStopped}
-            title={!isStopped ? `Cannot edit while ${strategy.status}` : undefined}
-            onClick={() => navigate(`/strategy/${strategy.id}/edit`)}
-          >
-            Edit
-          </Button>
+          {manage && (
+            <Button
+              variant="outline"
+              disabled={!isStopped}
+              title={!isStopped ? `Cannot edit while ${strategy.status}` : undefined}
+              onClick={() => navigate(`/strategy/${strategy.id}/edit`)}
+            >
+              Edit
+            </Button>
+          )}
           <Button variant="outline" onClick={() => navigate("/strategy")}>
             Back
           </Button>
-          <Button
-            variant="destructive"
-            disabled={!isStopped}
-            onClick={() => setConfirmDelete(true)}
-            title={!isStopped ? `Cannot delete while ${strategy.status}` : undefined}
-          >
-            Delete
-          </Button>
+          {manage && (
+            <Button
+              variant="destructive"
+              disabled={!isStopped}
+              onClick={() => setConfirmDelete(true)}
+              title={!isStopped ? `Cannot delete while ${strategy.status}` : undefined}
+            >
+              Delete
+            </Button>
+          )}
         </div>
       </div>
 
@@ -2952,8 +2968,8 @@ export default function StrategyDetail() {
       <Tabs defaultValue="live">
         <TabsList className="flex flex-wrap gap-1 bg-transparent" variant="line">
           <TabsTrigger value="live">Live</TabsTrigger>
-          <TabsTrigger value="logs">Logs</TabsTrigger>
-          <TabsTrigger value="setup">Setup</TabsTrigger>
+          {manage && <TabsTrigger value="logs">Logs</TabsTrigger>}
+          {manage && <TabsTrigger value="setup">Setup</TabsTrigger>}
           <TabsTrigger value="positions">Positions</TabsTrigger>
           <TabsTrigger value="orders">Orders</TabsTrigger>
           <TabsTrigger value="trades">Trades</TabsTrigger>
@@ -2978,16 +2994,20 @@ export default function StrategyDetail() {
             quote={quote}
           />
         </TabsContent>
-        <TabsContent value="logs" className="mt-4">
-          <StrategyLogsTab
-            strategy={strategy}
-            wsLogs={wsLogs}
-            liveState={liveState}
-          />
-        </TabsContent>
-        <TabsContent value="setup" className="mt-4">
-          <SetupTab strategy={strategy} />
-        </TabsContent>
+        {manage && (
+          <TabsContent value="logs" className="mt-4">
+            <StrategyLogsTab
+              strategy={strategy}
+              wsLogs={wsLogs}
+              liveState={liveState}
+            />
+          </TabsContent>
+        )}
+        {manage && (
+          <TabsContent value="setup" className="mt-4">
+            <SetupTab strategy={strategy} />
+          </TabsContent>
+        )}
         <TabsContent value="positions" className="mt-4">
           <PositionsTab
             positions={positionsQuery.data?.positions ?? []}
@@ -3017,6 +3037,7 @@ export default function StrategyDetail() {
             strategy={strategy}
             onRotate={() => rotateMutation.mutate()}
             rotating={rotateMutation.isPending}
+            canRotate={manage}
           />
         </TabsContent>
         <TabsContent value="history" className="mt-4">

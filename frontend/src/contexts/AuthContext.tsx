@@ -21,7 +21,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryKey: ["auth", "me"],
     queryFn: getMe,
     retry: false,
-    staleTime: 5 * 60 * 1000,
+    staleTime: 15_000,
+    refetchOnWindowFocus: true,
   });
 
   const login = useCallback(

@@ -40,3 +40,4 @@ class UserInfo(BaseModel):
     is_admin: bool
     broker: str | None = None
     broker_authenticated: bool = False
+    can_manage_strategies: bool = True

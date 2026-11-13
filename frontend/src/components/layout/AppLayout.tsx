@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useAuth } from "@/contexts/AuthContext";
+import { isPlatformAdmin } from "@/lib/admin";
 import { useTheme } from "@/contexts/ThemeContext";
 import { useTradingMode } from "@/contexts/TradingModeContext";
 import { cn } from "@/lib/utils";
@@ -411,7 +412,7 @@ function ProfileMenu({ onLogout }: { onLogout: () => void }) {
 // Mobile menu (below lg)
 // ---------------------------------------------------------------------------
 
-function MobileNav() {
+function MobileNav({ showAdmin }: { showAdmin: boolean }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -462,6 +463,17 @@ function MobileNav() {
               ))}
             </DropdownMenuGroup>
           ))}
+        {showAdmin && (
+          <DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              render={<NavLink to="/admin" />}
+              className="min-h-[44px] px-2"
+            >
+              <span className="text-sm font-medium">Admin Panel</span>
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -472,8 +484,9 @@ function MobileNav() {
 // ---------------------------------------------------------------------------
 
 export function AppLayout() {
-  const { logout } = useAuth();
+  const { logout, user } = useAuth();
   const navigate = useNavigate();
+  const showAdmin = isPlatformAdmin(user);
 
   const handleLogout = async () => {
     await logout();
@@ -508,11 +521,12 @@ export function AppLayout() {
                 <NavLeafLink key={item.to} to={item.to} label={item.label} />
               ) : null
             )}
+            {showAdmin && <NavLeafLink to="/admin" label="Admin Panel" />}
           </nav>
 
           {/* Mobile menu trigger */}
           <div className="lg:hidden">
-            <MobileNav />
+            <MobileNav showAdmin={showAdmin} />
           </div>
 
           {/* Spacer */}

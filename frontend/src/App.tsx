@@ -49,6 +49,7 @@ const StrategyDetail = lazy(() => import("@/pages/strategy/Detail"));
 const StrategyEdit = lazy(() => import("@/pages/strategy/Edit"));
 const Backtest = lazy(() => import("@/pages/Backtest"));
 const Playground = lazy(() => import("@/pages/Playground"));
+const AdminPanel = lazy(() => import("@/pages/AdminPanel"));
 
 function ToolFallback() {
   return (
@@ -332,6 +333,16 @@ function App() {
                   }
                 />
                 <Route
+                  path="/admin"
+                  element={
+                    <ProtectedRoute requiresPlatformAdmin>
+                      <Suspense fallback={<ToolFallback />}>
+                        <AdminPanel />
+                      </Suspense>
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
                   path="/strategy"
                   element={
                     <ProtectedRoute requiresBroker>
@@ -344,7 +355,7 @@ function App() {
                 <Route
                   path="/strategy/new"
                   element={
-                    <ProtectedRoute requiresBroker>
+                    <ProtectedRoute requiresBroker requiresStrategyManage>
                       <Suspense fallback={<ToolFallback />}>
                         <StrategyWizard />
                       </Suspense>
@@ -364,7 +375,7 @@ function App() {
                 <Route
                   path="/strategy/:id/edit"
                   element={
-                    <ProtectedRoute requiresBroker>
+                    <ProtectedRoute requiresBroker requiresStrategyManage>
                       <Suspense fallback={<ToolFallback />}>
                         <StrategyEdit />
                       </Suspense>

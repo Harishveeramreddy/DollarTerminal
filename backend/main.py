@@ -310,8 +310,10 @@ app.include_router(strategy_ws_router)
 
 # Playground — REST + WebSocket tester surfaced at /playground in the SPA.
 from backend.routers.playground import router as playground_router
+from backend.routers.admin import router as admin_router
 
 app.include_router(playground_router)
+app.include_router(admin_router)
 
 
 # Health check

@@ -1,13 +1,21 @@
 import { Navigate } from "react-router-dom";
 import type { ReactNode } from "react";
 import { useAuth } from "@/contexts/AuthContext";
+import { canManageStrategies, isPlatformAdmin } from "@/lib/admin";
 
 interface ProtectedRouteProps {
   children: ReactNode;
   requiresBroker?: boolean;
+  requiresPlatformAdmin?: boolean;
+  requiresStrategyManage?: boolean;
 }
 
-export function ProtectedRoute({ children, requiresBroker = false }: ProtectedRouteProps) {
+export function ProtectedRoute({
+  children,
+  requiresBroker = false,
+  requiresPlatformAdmin = false,
+  requiresStrategyManage = false,
+}: ProtectedRouteProps) {
   const { user, loading } = useAuth();
 
   if (loading) {
@@ -27,6 +35,14 @@ export function ProtectedRoute({ children, requiresBroker = false }: ProtectedRo
 
   if (requiresBroker && !user.broker_authenticated) {
     return <Navigate to="/broker/select" replace />;
+  }
+
+  if (requiresPlatformAdmin && !isPlatformAdmin(user)) {
+    return <Navigate to="/dashboard" replace />;
+  }
+
+  if (requiresStrategyManage && !canManageStrategies(user)) {
+    return <Navigate to="/strategy" replace />;
   }
 
   return <>{children}</>;

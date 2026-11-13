@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.config import get_settings
+from backend.admin_access import require_strategy_manage
 from backend.dependencies import get_broker_context, get_current_user, get_db, BrokerContext
 from backend.models.strategy_module import SmStrategy
 from backend.models.user import User
@@ -529,7 +530,7 @@ async def strategy_backtest_status(
 async def create_strategy(
     payload: StrategyCreate,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_strategy_manage),
     db: AsyncSession = Depends(get_db),
 ):
     body = payload.model_dump(mode="python")
@@ -555,7 +556,7 @@ async def update_strategy(
     strategy_id: int,
     patch: StrategyUpdate,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_strategy_manage),
     db: AsyncSession = Depends(get_db),
 ):
     patch_dict = patch.model_dump(mode="python", exclude_unset=True)
@@ -576,7 +577,7 @@ async def update_strategy(
 @router.delete("/{strategy_id}")
 async def delete_strategy(
     strategy_id: int,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_strategy_manage),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -593,7 +594,7 @@ async def delete_strategy(
 async def rotate_webhook_token(
     strategy_id: int,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_strategy_manage),
     db: AsyncSession = Depends(get_db),
 ):
     try:

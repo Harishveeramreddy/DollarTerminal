@@ -13,6 +13,12 @@ if [[ -n "${RENDER_EXTERNAL_HOSTNAME:-}" ]]; then
     export CORS_ORIGINS="${CORS_ORIGINS:-https://${RENDER_EXTERNAL_HOSTNAME}}"
 fi
 
+# DigitalOcean App Platform injects APP_URL (https://....ondigitalocean.app).
+if [[ -n "${APP_URL:-}" ]]; then
+    export FRONTEND_URL="${FRONTEND_URL:-${APP_URL}}"
+    export CORS_ORIGINS="${CORS_ORIGINS:-${APP_URL}}"
+fi
+
 envsubst '${PORT}' < /app/docker/nginx.conf.template > /tmp/nginx.conf
 
 python migrate_all.py
