@@ -19,6 +19,18 @@ if [[ -n "${APP_URL:-}" ]]; then
     export CORS_ORIGINS="${CORS_ORIGINS:-${APP_URL}}"
 fi
 
+if [[ -z "${DATABASE_URL:-}" && -n "${PGHOST:-}" ]]; then
+    export DATABASE_URL="postgresql://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${PGDATABASE}?sslmode=require"
+fi
+
+if [[ -n "${APP_URL:-}" ]]; then
+    echo "Using database ${DATABASE_URL##*@}"
+    if [[ -z "${DATABASE_URL:-}" || "${DATABASE_URL}" == *"localhost"* ]]; then
+        echo "DATABASE_URL is not bound to dollarbot-db." >&2
+        exit 1
+    fi
+fi
+
 envsubst '${PORT}' < /app/docker/nginx.conf.template > /tmp/nginx.conf
 
 python migrate_all.py

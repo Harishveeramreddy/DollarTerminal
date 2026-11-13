@@ -1,16 +1,13 @@
 # DigitalOcean App Platform spec.
-# Pushing to digitalOcean deploys automatically (github.deploy_on_push).
+# Pushing to the digitalOcean branch deploys automatically.
 #
-# Create the app:
-#   doctl apps create --spec .do/app.yaml
-# Or Apps → Create App → GitHub repo; App Platform will pick up this file.
+# Components created with this spec:
+#   web              Dockerfile (FastAPI + built React)
+#   dollarbot-db     PostgreSQL 16
+#   dollarbot-redis  Redis
 #
-# Before the first deploy:
-#   1. Set github.repo to your GitHub owner/name
-#   2. In the App dashboard, set APP_SECRET_KEY and ENCRYPTION_PEPPER
-#      (Secrets). If you restore a Render dump, reuse that ENCRYPTION_PEPPER.
-# Keep instance_count at 1 so strategy schedulers and broker sockets do not
-# run twice.
+# production: false provisions App Platform databases with the app.
+# Managed clusters later: production: true plus cluster_name.
 
 name: dollarbot
 region: blr
@@ -33,16 +30,16 @@ databases:
   - name: dollarbot-db
     engine: PG
     version: "16"
-    production: true
+    production: false
   - name: dollarbot-redis
     engine: REDIS
-    production: true
+    production: false
 
 services:
   - name: web
     dockerfile_path: Dockerfile
     source_dir: /
-    http_port: 8080
+    http_port: 10000
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-2gb
     github:
@@ -60,6 +57,22 @@ services:
       - key: DATABASE_URL
         scope: RUN_TIME
         value: ${dollarbot-db.DATABASE_URL}
+      - key: PGHOST
+        scope: RUN_TIME
+        value: ${dollarbot-db.HOSTNAME}
+      - key: PGPORT
+        scope: RUN_TIME
+        value: ${dollarbot-db.PORT}
+      - key: PGUSER
+        scope: RUN_TIME
+        value: ${dollarbot-db.USERNAME}
+      - key: PGPASSWORD
+        type: SECRET
+        scope: RUN_TIME
+        value: ${dollarbot-db.PASSWORD}
+      - key: PGDATABASE
+        scope: RUN_TIME
+        value: ${dollarbot-db.DATABASE}
       - key: REDIS_URL
         scope: RUN_TIME
         value: ${dollarbot-redis.DATABASE_URL}
