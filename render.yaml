@@ -34,6 +34,11 @@ services:
         value: "false"
       - key: WEBSOCKET_URL
         value: /market-ws
+      # Proxy URL from the QuotaGuard Static dashboard. Set the value in
+      # Render; do not commit it. Leave unset to egress from Render's IP.
+      # http://username:password@host:9293
+      - key: QUOTAGUARDSTATIC_URL
+        sync: false
 
   - type: keyvalue
     name: openbull-redis

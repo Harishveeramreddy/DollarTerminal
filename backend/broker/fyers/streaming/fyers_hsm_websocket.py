@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Optional
 
 import websocket
 
+from backend.utils.outbound_proxy import websocket_proxy_options
+
 
 class FyersHSMWebSocket:
     """
@@ -861,7 +863,10 @@ class FyersHSMWebSocket:
                 )
 
                 # Run until disconnection
-                self.ws.run_forever(sslopt={"cert_reqs": ssl.CERT_NONE})
+                self.ws.run_forever(
+                    sslopt={"cert_reqs": ssl.CERT_NONE},
+                    **websocket_proxy_options(),
+                )
 
             except Exception as e:
                 self.logger.error(f"HSM WebSocket run error: {e}")

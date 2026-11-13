@@ -29,6 +29,7 @@ from backend.broker.upstox.mapping.order_data import (
     get_symbol_exchange_from_token,
     get_token_from_cache,
 )
+from backend.utils.outbound_proxy import websocket_proxy_options
 from backend.websocket_proxy.base_adapter import (
     BaseBrokerAdapter,
     MODE_DEPTH,
@@ -265,6 +266,7 @@ class AngelAdapter(BaseBrokerAdapter):
                     sslopt={"cert_reqs": ssl.CERT_NONE},
                     ping_interval=HEARTBEAT_INTERVAL,
                     ping_payload="ping",
+                    **websocket_proxy_options(),
                 )
             except Exception as e:
                 logger.error("Angel WS run_forever error: %s", e)

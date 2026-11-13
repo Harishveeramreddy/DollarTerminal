@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 
 from pydantic import field_validator
@@ -70,6 +71,12 @@ class Settings(BaseSettings):
     max_websocket_connections: int = 3
     enable_connection_pooling: bool = True
 
+    # QuotaGuard Static IP. Optional. When set, broker REST and market-data
+    # WebSockets egress through this HTTP proxy so a broker can whitelist a
+    # fixed address. Leave empty for local development.
+    # http://username:password@host:9293
+    quotaguardstatic_url: str = ""
+
     @field_validator("database_url", mode="before")
     @classmethod
     def normalize_database_url(cls, value: str) -> str:
@@ -96,4 +103,13 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    # Keep the URL on QUOTAGUARDSTATIC_URL only. pydantic can load it from
+    # .env without exporting it, and the broker clients read it from here.
+    # It is intentionally not copied to HTTP_PROXY.
+    if settings.quotaguardstatic_url.strip():
+        os.environ["QUOTAGUARDSTATIC_URL"] = settings.quotaguardstatic_url.strip()
+    from backend.utils.outbound_proxy import activate_quotaguard
+
+    activate_quotaguard(os.environ.get("QUOTAGUARDSTATIC_URL", ""))
+    return settings

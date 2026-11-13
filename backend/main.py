@@ -20,6 +20,27 @@ from backend.utils.redis_client import close_redis
 
 settings = get_settings()
 
+
+def _log_quotaguard_egress() -> None:
+    """Confirm the static-IP proxy and print the address brokers must allow."""
+    from backend.utils.outbound_proxy import (
+        proxy_endpoint_label,
+        public_proxy_error,
+        read_egress_ip,
+    )
+
+    label = proxy_endpoint_label()
+    if not label:
+        return
+    logger.info("QuotaGuard static IP proxy enabled (%s)", label)
+    try:
+        # QuotaGuard load-balances across two static IPs. This check reports
+        # the one used for this request; whitelist both from the dashboard.
+        logger.info("QuotaGuard egress IP: %s", read_egress_ip())
+    except Exception as exc:
+        logger.error("QuotaGuard egress IP check failed: %s", public_proxy_error(exc))
+
+
 # Centralized logging — installs console + rotating file handlers, sensitive-
 # data redaction, request-id stamping, and a DB sink for WARNING+ records.
 setup_logging(settings)
@@ -30,6 +51,7 @@ logger = get_logger("openbull")
 async def lifespan(app: FastAPI):
     # Startup
     logger.info("OpenBull starting up...")
+    _log_quotaguard_egress()
 
     # Create all tables
     async with engine.begin() as conn:

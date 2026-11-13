@@ -88,7 +88,23 @@ Angel One uses the application's credential/login flow rather than an OAuth GET 
 
 Then open **Broker Config** in OpenBull, enter the broker credentials, and ensure any configured redirect URL exactly matches the corresponding HTTPS callback above. Broker portals commonly reject even a trailing-slash mismatch.
 
-## 7. Optional custom domain
+## 7. Static egress IP (QuotaGuard)
+
+Render's shared regional addresses are not a fixed pair you can give a broker. [Render's QuotaGuard guide](https://render.com/docs/quotaguard) and [QuotaGuard's Render integration](https://www.quotaguard.com/docs/platforms/render/render-integration/) use a selective proxy: the `QUOTAGUARDSTATIC_URL` variable does not move traffic by itself. This app passes that URL only to broker REST calls and broker market-data WebSockets. Postgres, Redis, instrument-master downloads, and other HTTP clients stay on Render's normal path.
+
+The proxy adds a network hop, so check broker latency after enabling it.
+
+1. Create a QuotaGuard Static account. On the Outbound Proxy Setup page, copy the proxy URL (`http://username:password@HOST:9293`) and **both** static IPs. QuotaGuard load-balances across the pair, so the broker must allow both.
+2. Open **Render Dashboard > openbull > Environment**. Set `QUOTAGUARDSTATIC_URL` to that proxy URL. Do not put the URL in `render.yaml` or in git. `render.yaml` only declares the key with `sync: false`.
+3. Save the variable so Render redeploys.
+4. In the deploy logs, confirm `QUOTAGUARDSTATIC_URL is set` and `QuotaGuard egress IP: ...`. That check calls `https://ip.quotaguard.com` through the proxy and prints one of the two addresses. Allowlist both addresses from the dashboard, not only the one in the log.
+5. Add both IPs to the broker's IP allow list, then connect the broker again.
+
+Leave `QUOTAGUARDSTATIC_URL` unset for local development. Broker traffic then uses your machine's address.
+
+You do not need QuotaGuard for the Render Postgres database or the Render Key Value instance. Those stay on Render's private network.
+
+## 8. Optional custom domain
 
 1. Open **Render Dashboard > openbull > Settings > Custom Domains**.
 2. Add the domain and create the DNS records Render displays.
@@ -102,7 +118,7 @@ CORS_ORIGINS=https://trade.example.com
 4. Update every broker callback URL to use the custom domain.
 5. Trigger **Manual Deploy > Deploy latest commit**.
 
-## 8. Update the application
+## 9. Update the application
 
 Push changes to the connected branch. `autoDeployTrigger: commit` causes Render to rebuild and deploy automatically:
 
@@ -112,7 +128,7 @@ git push origin main
 
 Every new container startup reruns the idempotent migration script.
 
-## 9. Roll back a failed release
+## 10. Roll back a failed release
 
 1. Open **Render Dashboard > openbull > Deploys**.
 2. Select the last working deploy.
@@ -138,6 +154,10 @@ Confirm the site is being opened over HTTPS and `COOKIE_SECURE` is `true`. For a
 ### Market data WebSocket does not connect
 
 Keep `WEBSOCKET_URL=/market-ws`. Nginx converts that same-origin path into the public `wss://` URL and proxies it to the internal WebSocket server on port 8765.
+
+### Broker rejects the connection for IP
+
+Confirm `QUOTAGUARDSTATIC_URL` is set on the Render service and the latest deploy logged `QuotaGuard egress IP`. Whitelist both static IPs shown in the QuotaGuard dashboard, not only the one printed in the log. QuotaGuard alternates between them.
 
 ### Broker OAuth reports an invalid redirect URI
 

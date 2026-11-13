@@ -20,6 +20,7 @@ from backend.broker.upstox.mapping.order_data import (
     get_token_from_cache,
 )
 from backend.broker.upstox.streaming import MarketDataFeedV3_pb2
+from backend.utils.outbound_proxy import quotaguard_proxy_url, websocket_proxy_options
 from backend.websocket_proxy.base_adapter import (
     BaseBrokerAdapter,
     MODE_DEPTH,
@@ -142,6 +143,7 @@ class UpstoxAdapter(BaseBrokerAdapter):
                     sslopt={"cert_reqs": ssl.CERT_REQUIRED},
                     ping_interval=30,
                     ping_timeout=10,
+                    **websocket_proxy_options(),
                 )
             except Exception as e:
                 logger.error("Upstox WS run_forever error: %s", e)
@@ -332,7 +334,13 @@ class UpstoxAdapter(BaseBrokerAdapter):
     def _get_ws_url(self) -> str | None:
         try:
             headers = {"Accept": "application/json", "Authorization": f"Bearer {self.auth_token}"}
-            resp = httpx.get(AUTH_ENDPOINT, headers=headers, timeout=10)
+            proxy = quotaguard_proxy_url()
+            resp = httpx.get(
+                AUTH_ENDPOINT,
+                headers=headers,
+                timeout=10,
+                **({"proxy": proxy} if proxy else {}),
+            )
             resp.raise_for_status()
             url = resp.json().get("data", {}).get("authorized_redirect_uri")
             if url:

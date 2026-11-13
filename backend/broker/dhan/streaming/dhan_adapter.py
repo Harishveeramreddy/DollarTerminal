@@ -26,6 +26,7 @@ from backend.broker.dhan.streaming.dhan_mapping import (
     DhanCapabilityRegistry,
     DhanExchangeMapper,
 )
+from backend.utils.outbound_proxy import websocket_proxy_options
 from backend.websocket_proxy.base_adapter import (
     BaseBrokerAdapter,
     MODE_DEPTH,
@@ -283,7 +284,11 @@ class DhanAdapter(BaseBrokerAdapter):
         while self._running:
             self._reconnect_reset_signal = False
             try:
-                self._ws.run_forever(ping_interval=30, ping_timeout=10)
+                self._ws.run_forever(
+                    ping_interval=30,
+                    ping_timeout=10,
+                    **websocket_proxy_options(),
+                )
             except Exception as e:
                 logger.error("Dhan WS run_forever error: %s", e)
 

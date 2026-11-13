@@ -66,6 +66,8 @@ SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # the bare rule's narrower replacement.
     (re.compile(r"(api[_-]?key\s*[=:]\s*)[^\s,;]+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(password\s*[=:]\s*)[^\s,;]+", re.IGNORECASE), r"\1[REDACTED]"),
+    # Proxy URLs such as QuotaGuard's http://user:password@host:9293.
+    (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), "://[REDACTED]@"),
     (re.compile(r"(access[_-]?token\s*[=:]\s*)[^\s,;]+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(refresh[_-]?token\s*[=:]\s*)[^\s,;]+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(secret\s*[=:]\s*)[^\s,;]+", re.IGNORECASE), r"\1[REDACTED]"),
@@ -106,6 +108,15 @@ class SensitiveDataFilter(logging.Filter):
                 for arg in args_tuple:
                     if isinstance(arg, (str, bytes, bytearray)):
                         as_str = arg if isinstance(arg, str) else arg.decode("utf-8", "replace")
+                        redacted = _redact(as_str)
+                        if redacted != as_str:
+                            new_args.append(redacted)
+                            changed = True
+                            continue
+                    elif isinstance(arg, BaseException):
+                        # httpx/websocket errors embed the proxy URL, including
+                        # the QuotaGuard password. Redact before formatting.
+                        as_str = str(arg)
                         redacted = _redact(as_str)
                         if redacted != as_str:
                             new_args.append(redacted)

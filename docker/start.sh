@@ -13,6 +13,14 @@ if [[ -n "${RENDER_EXTERNAL_HOSTNAME:-}" ]]; then
     export CORS_ORIGINS="${CORS_ORIGINS:-https://${RENDER_EXTERNAL_HOSTNAME}}"
 fi
 
+# QuotaGuard is selective. The URL stays in QUOTAGUARDSTATIC_URL and is not
+# exported as HTTP_PROXY, so Postgres, Redis, and other clients keep
+# Render's normal path. Broker HTTP and WebSocket clients read it themselves.
+# https://render.com/docs/quotaguard
+if [[ -n "${QUOTAGUARDSTATIC_URL:-}" ]]; then
+    echo "QUOTAGUARDSTATIC_URL is set; broker clients will use QuotaGuard"
+fi
+
 envsubst '${PORT}' < /app/docker/nginx.conf.template > /tmp/nginx.conf
 
 python migrate_all.py
