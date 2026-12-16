@@ -5,6 +5,7 @@ export interface BrokerListItem {
   is_configured: boolean;
   is_active: boolean;
   oauth_type: string;
+  auto_login_enabled?: boolean;
 }
 
 export interface BrokerConfigData {
@@ -13,6 +14,24 @@ export interface BrokerConfigData {
   api_secret: string;
   redirect_url: string;
   client_id?: string;
+  // Upstox auto-login (write-only; never returned by the API).
+  pin?: string;
+  totp_secret?: string;
+  auto_login_enabled?: boolean;
+  clear_pin?: boolean;
+  clear_totp_secret?: boolean;
+}
+
+export interface BrokerCredentialsResponse {
+  broker_name: string;
+  api_key_masked: string;
+  api_secret_masked: string;
+  redirect_url: string;
+  is_active: boolean;
+  client_id?: string | null;
+  auto_login_enabled: boolean;
+  has_pin: boolean;
+  has_totp_secret: boolean;
 }
 
 export interface BrokerConfigResponse {

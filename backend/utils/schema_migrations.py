@@ -119,6 +119,18 @@ def run_startup_migrations() -> None:
         _add_column_if_missing(
             engine, "sm_strategy", "last_backtest", "JSONB",
         )
+        # Per-user Upstox TOTP auto-login (multi-user): opt-in flag plus
+        # Fernet-encrypted PIN/TOTP secret per user.
+        _add_column_if_missing(
+            engine, "broker_configs", "auto_login_enabled",
+            "BOOLEAN NOT NULL DEFAULT FALSE",
+        )
+        _add_column_if_missing(
+            engine, "broker_configs", "encrypted_pin", "TEXT"
+        )
+        _add_column_if_missing(
+            engine, "broker_configs", "encrypted_totp_secret", "TEXT"
+        )
     except Exception:
         logger.exception("Startup schema migration failed")
     finally:

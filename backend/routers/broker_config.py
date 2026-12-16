@@ -10,6 +10,10 @@ from backend.models.user import User
 from backend.models.broker_config import BrokerConfig
 from backend.schemas.broker import BrokerConfigCreate, BrokerConfigResponse, BrokerListItem
 from backend.security import encrypt_value, decrypt_value
+from backend.services.upstox_auto_login import (
+    AutoLoginConfigError,
+    resolve_auto_login_values,
+)
 from backend.utils.plugin_loader import get_all_plugins
 
 logger = logging.getLogger(__name__)
@@ -46,6 +50,7 @@ async def list_brokers(
             is_configured=cfg is not None,
             is_active=cfg.is_active if cfg else False,
             oauth_type=info.get("oauth_type", ""),
+            auto_login_enabled=bool(cfg.auto_login_enabled) if cfg else False,
         ))
     return brokers
 
@@ -76,7 +81,28 @@ async def get_broker_credentials(
         redirect_url=config.redirect_url,
         is_active=config.is_active,
         client_id=client_id,
+        auto_login_enabled=bool(config.auto_login_enabled),
+        has_pin=bool(config.encrypted_pin),
+        has_totp_secret=bool(config.encrypted_totp_secret),
     )
+
+
+
+def apply_auto_login_fields(data: BrokerConfigCreate, existing) -> dict:
+    """HTTP wrapper around resolve_auto_login_values (see service)."""
+    try:
+        return resolve_auto_login_values(
+            broker_name=data.broker_name,
+            pin=data.pin,
+            totp_secret=data.totp_secret,
+            auto_login_enabled=data.auto_login_enabled,
+            clear_pin=data.clear_pin,
+            clear_totp_secret=data.clear_totp_secret,
+            existing=existing,
+            encrypt_fn=encrypt_value,
+        )
+    except AutoLoginConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.put("/credentials")
@@ -116,6 +142,8 @@ async def save_broker_credentials(
     if data.broker_name == "dhan" and not final_client_id:
         raise HTTPException(status_code=400, detail="Dhan requires a Client ID.")
 
+    auto_login_values = apply_auto_login_fields(data, existing)
+
     if existing:
         if data.api_key:
             existing.api_key = encrypt_value(data.api_key)
@@ -127,6 +155,8 @@ async def save_broker_credentials(
         if data.client_id:
             extra["client_id"] = data.client_id
         existing.extra_config = extra
+        for key, value in auto_login_values.items():
+            setattr(existing, key, value)
         # SQLAlchemy doesn't auto-detect mutations to JSONB dicts.
         flag_modified(existing, "extra_config")
     else:
@@ -139,6 +169,7 @@ async def save_broker_credentials(
             redirect_url=data.redirect_url or "",
             is_active=False,
             extra_config=extra,
+            **auto_login_values,
         ))
 
     await db.commit()

@@ -9,6 +9,8 @@ services:
     healthCheckPath: /health
     autoDeployTrigger: commit
     envVars:
+      - key: APP_ENV
+        value: production
       - key: APP_SECRET_KEY
         generateValue: true
       - key: ENCRYPTION_PEPPER
@@ -39,6 +41,35 @@ services:
       # http://username:password@host:9293
       - key: QUOTAGUARDSTATIC_URL
         sync: false
+      # Upstox TOTP auto-login master kill switch (multi-user; each
+      # user's PIN/TOTP secret are stored encrypted in the DB via Broker
+      # Configuration — no per-user env vars). Disabled by default; flip
+      # to "true" in the Render dashboard after testing. See
+      # docs/upstox-auto-login.md.
+      - key: UPSTOX_AUTO_LOGIN_ENABLED
+        value: "false"
+      - key: UPSTOX_AUTO_LOGIN_REQUIRE_PROXY
+        value: "true"
+      - key: ALERT_WEBHOOK_URL
+        sync: false
+
+  # NOTE: no Render Cron Job is declared here on purpose. A cron service
+  # is a separate (potentially paid) resource and would need the same
+  # DATABASE_URL / ENCRYPTION_PEPPER / QUOTAGUARDSTATIC_URL /
+  # UPSTOX_AUTO_LOGIN_ENABLED
+  # env vars. The in-process Mon-Fri 08:50 IST scheduler only fires while
+  # this web service is awake; on the free plan it can sleep when idle.
+  # See docs/upstox-auto-login.md for the cron/external-trigger options
+  # before adding a service like:
+  #   - type: cron
+  #     name: upstox-auto-login
+  #     runtime: docker
+  #     region: singapore
+  #     schedule: "20 3 * * 1-5"   # 08:50 IST = 03:20 UTC, Mon-Fri
+  #     dockerfilePath: ./Dockerfile
+  #     dockerContext: .
+  #     dockerCommand: python -m backend.jobs.upstox_login --login-only
+  #     envVars: [...]  # copy the web service env vars above
 
   - type: keyvalue
     name: openbull-redis
