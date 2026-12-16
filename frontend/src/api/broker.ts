@@ -4,6 +4,7 @@ import type {
   BrokerListItem,
   BrokerConfigData,
   BrokerConfigResponse,
+  BrokerCredentialsResponse,
   BrokerRedirectResponse,
 } from "@/types/broker";
 
@@ -12,8 +13,12 @@ export async function listBrokers(): Promise<BrokerListItem[]> {
   return response.data;
 }
 
-export async function getBrokerCredentials(name: string): Promise<BrokerConfigData> {
-  const response = await api.get<BrokerConfigData>(`/web/broker/credentials/${name}`);
+export async function getBrokerCredentials(
+  name: string,
+): Promise<BrokerCredentialsResponse> {
+  const response = await api.get<BrokerCredentialsResponse>(
+    `/web/broker/credentials/${name}`,
+  );
   return response.data;
 }
 
@@ -24,6 +29,11 @@ export async function saveBrokerCredentials(data: BrokerConfigData): Promise<Bro
     api_secret: data.api_secret,
     redirect_url: data.redirect_url,
     client_id: data.client_id ?? null,
+    pin: data.pin || null,
+    totp_secret: data.totp_secret || null,
+    auto_login_enabled: data.auto_login_enabled ?? null,
+    clear_pin: data.clear_pin ?? false,
+    clear_totp_secret: data.clear_totp_secret ?? false,
   });
   return response.data;
 }
