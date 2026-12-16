@@ -14,11 +14,9 @@ class BrokerConfigCreate(BaseModel):
     # These are never echoed back in any response.
     pin: Optional[str] = Field(default=None, repr=False)
     totp_secret: Optional[str] = Field(default=None, repr=False)
-    proxy_url: Optional[str] = Field(default=None, repr=False)
     auto_login_enabled: Optional[bool] = None
     clear_pin: bool = False
     clear_totp_secret: bool = False
-    clear_proxy_url: bool = False
 
 
 class BrokerConfigResponse(BaseModel):
@@ -28,11 +26,10 @@ class BrokerConfigResponse(BaseModel):
     redirect_url: str
     is_active: bool
     client_id: Optional[str] = None
-    # Auto-login status only — never the PIN/TOTP secret/proxy credentials.
+    # Auto-login status only — never the PIN/TOTP secret.
     auto_login_enabled: bool = False
     has_pin: bool = False
     has_totp_secret: bool = False
-    has_proxy_url: bool = False
 
 
 class BrokerListItem(BaseModel):
