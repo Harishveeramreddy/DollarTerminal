@@ -1,14 +1,19 @@
 import os
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
+
+from backend.utils.production_config import validate_production_config
 
 
 class Settings(BaseSettings):
+    # "production" enables fail-fast validation of core secrets/database.
+    app_env: str = "development"
+
     # Core secrets
-    app_secret_key: str
-    encryption_pepper: str
+    app_secret_key: str = Field(repr=False)
+    encryption_pepper: str = Field(repr=False)
 
     # Database
     database_url: str = "postgresql+asyncpg://postgres:123456@localhost:5432/openbull"
@@ -75,7 +80,32 @@ class Settings(BaseSettings):
     # WebSockets egress through this HTTP proxy so a broker can whitelist a
     # fixed address. Leave empty for local development.
     # http://username:password@host:9293
-    quotaguardstatic_url: str = ""
+    quotaguardstatic_url: str = Field(default="", repr=False)
+
+    # Upstox TOTP auto-login. Disabled by default; the enabled flag is the
+    # kill switch. PIN/TOTP secret are env-only and excluded from reprs.
+    upstox_auto_login_enabled: bool = False
+    upstox_pin: str = Field(default="", repr=False)
+    upstox_totp_secret: str = Field(default="", repr=False)
+    # User id, username, or email selecting the Upstox config to log in.
+    # Empty is allowed only when exactly one Upstox config exists.
+    upstox_auto_login_user: str = ""
+    # Fail closed when the static-IP proxy is missing (local testing aside).
+    upstox_auto_login_require_proxy: bool = True
+    # Optional redacted success/failure alert webhook.
+    alert_webhook_url: str = Field(default="", repr=False)
+
+    @model_validator(mode="after")
+    def validate_production(self):
+        errors = validate_production_config({
+            "app_env": self.app_env,
+            "app_secret_key": self.app_secret_key,
+            "encryption_pepper": self.encryption_pepper,
+            "database_url": self.database_url,
+        })
+        if errors:
+            raise ValueError("; ".join(errors))
+        return self
 
     @field_validator("database_url", mode="before")
     @classmethod
