@@ -84,7 +84,6 @@ async def get_broker_credentials(
         auto_login_enabled=bool(config.auto_login_enabled),
         has_pin=bool(config.encrypted_pin),
         has_totp_secret=bool(config.encrypted_totp_secret),
-        has_proxy_url=bool(config.encrypted_proxy_url),
     )
 
 
@@ -96,11 +95,9 @@ def apply_auto_login_fields(data: BrokerConfigCreate, existing) -> dict:
             broker_name=data.broker_name,
             pin=data.pin,
             totp_secret=data.totp_secret,
-            proxy_url=data.proxy_url,
             auto_login_enabled=data.auto_login_enabled,
             clear_pin=data.clear_pin,
             clear_totp_secret=data.clear_totp_secret,
-            clear_proxy_url=data.clear_proxy_url,
             existing=existing,
             encrypt_fn=encrypt_value,
         )
