@@ -82,14 +82,11 @@ class Settings(BaseSettings):
     # http://username:password@host:9293
     quotaguardstatic_url: str = Field(default="", repr=False)
 
-    # Upstox TOTP auto-login. Disabled by default; the enabled flag is the
-    # kill switch. PIN/TOTP secret are env-only and excluded from reprs.
+    # Upstox TOTP auto-login master kill switch (admin-level, disabled by
+    # default). Multi-user: each user's PIN/TOTP secret/proxy are entered
+    # in Broker Configuration and stored encrypted in the DB — there are
+    # deliberately no per-user env vars for them.
     upstox_auto_login_enabled: bool = False
-    upstox_pin: str = Field(default="", repr=False)
-    upstox_totp_secret: str = Field(default="", repr=False)
-    # User id, username, or email selecting the Upstox config to log in.
-    # Empty is allowed only when exactly one Upstox config exists.
-    upstox_auto_login_user: str = ""
     # Fail closed when the static-IP proxy is missing (local testing aside).
     upstox_auto_login_require_proxy: bool = True
     # Optional redacted success/failure alert webhook.
