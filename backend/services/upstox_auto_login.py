@@ -2,8 +2,8 @@
 
 Multi-user security model:
 - This algo serves multiple people. Each user opts in individually in
-  Broker Configuration and supplies their own Upstox PIN + TOTP secret
-  (and optionally their own static-IP proxy URL). Those values are stored
+  Broker Configuration and supplies their own Upstox PIN + TOTP secret.
+  Those values are stored
   Fernet-encrypted on that user's ``BrokerConfig`` row — never in env
   vars, never committed, never logged or included in alerts, and never
   returned by the API.
@@ -15,12 +15,8 @@ Multi-user security model:
   does NOT switch a user away from another active broker. Upstox is
   marked active only if it already was, or if no broker was active
   (enabling auto-login then implies Upstox is the intended broker).
-- Egress: a user's own proxy URL, when set, is used for their TOTP login
-  + profile verification. Otherwise the shared QuotaGuard client is
-  used. NOTE: the order/data paths still use the shared global proxy
-  (they receive only an auth token, no user context), so per-user
-  static-IP routing for live orders is a documented limitation — see
-  docs/upstox-auto-login.md.
+- Egress: the existing shared QuotaGuard proxied client is used for
+  TOTP login + profile verification, exactly as for manual login/orders.
 - Credential rejections are never retried (lockout risk); only transient
   network/429/5xx failures retry, with a fresh TOTP each time.
 
@@ -45,7 +41,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timezone
 from typing import Any, Callable, Mapping
-from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -146,7 +141,6 @@ class AutoLoginTarget:
     api_key: str = field(repr=False)
     pin: str = field(default="", repr=False)
     totp_secret: str = field(default="", repr=False)
-    proxy_url: str = field(default="", repr=False)
     config_is_active: bool = False
     other_broker_active: bool = False
     existing_token_updated_at: datetime | None = None
@@ -160,12 +154,10 @@ class AutoLoginTarget:
     def validate(self, *, global_proxy_configured: bool, require_proxy: bool) -> None:
         validate_pin(self.pin)
         decode_totp_secret(self.totp_secret)
-        if self.proxy_url:
-            validate_proxy_url(self.proxy_url)
-        elif require_proxy and not global_proxy_configured:
+        if require_proxy and not global_proxy_configured:
             raise AutoLoginConfigError(
-                "No static-IP proxy configured for this user (per-user proxy "
-                "URL or QUOTAGUARDSTATIC_URL); refusing auto-login from a "
+                "Shared static-IP proxy is not configured "
+                "(QUOTAGUARDSTATIC_URL); refusing auto-login from a "
                 "non-whitelisted egress IP"
             )
 
@@ -183,31 +175,15 @@ def validate_pin(pin: str) -> str:
     return pin
 
 
-def validate_proxy_url(url: str) -> str:
-    """Validate an http(s) proxy URL without echoing it (it has a password)."""
-    url = (url or "").strip()
-    parsed = urlparse(url)
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or port is None:
-        raise AutoLoginConfigError(
-            "Proxy URL must look like http://username:password@host:port"
-        )
-    return url
-
 
 def resolve_auto_login_values(
     *,
     broker_name: str,
     pin: str | None,
     totp_secret: str | None,
-    proxy_url: str | None,
     auto_login_enabled: bool | None,
     clear_pin: bool,
     clear_totp_secret: bool,
-    clear_proxy_url: bool,
     existing: Any,
     encrypt_fn: Callable[[str], str],
 ) -> dict:
@@ -218,8 +194,8 @@ def resolve_auto_login_values(
     a secret-free message. ``existing`` may be None (first-time setup).
     """
     wants_auto = any([
-        pin, totp_secret, proxy_url, auto_login_enabled,
-        clear_pin, clear_totp_secret, clear_proxy_url,
+        pin, totp_secret, auto_login_enabled,
+        clear_pin, clear_totp_secret,
     ])
     if broker_name != BROKER_NAME:
         if wants_auto:
@@ -246,11 +222,6 @@ def resolve_auto_login_values(
         totp_secret, getattr(existing, "encrypted_totp_secret", None),
         clear_totp_secret, _totp,
     )
-    encrypted_proxy = resolve(
-        proxy_url, getattr(existing, "encrypted_proxy_url", None),
-        clear_proxy_url, validate_proxy_url,
-    )
-
     if auto_login_enabled is not None:
         enabled = bool(auto_login_enabled)
     else:
@@ -266,7 +237,6 @@ def resolve_auto_login_values(
         "auto_login_enabled": enabled,
         "encrypted_pin": encrypted_pin,
         "encrypted_totp_secret": encrypted_totp,
-        "encrypted_proxy_url": encrypted_proxy,
     }
 
 
@@ -500,7 +470,6 @@ async def select_targets(
             api_key=_dec(cfg.api_key),
             pin=_dec(cfg.encrypted_pin),
             totp_secret=_dec(cfg.encrypted_totp_secret),
-            proxy_url=_dec(cfg.encrypted_proxy_url),
             config_is_active=bool(cfg.is_active),
             other_broker_active=other_active,
             existing_token_updated_at=auth.updated_at if auth else None,
@@ -568,18 +537,14 @@ def _global_proxy_configured() -> bool:
     return quotaguard_proxy_url() is not None
 
 
-def _client_for_target(target: AutoLoginTarget):
-    """(client, close_when_done). Per-user proxy gets its own client."""
-    if target.proxy_url:
-        from backend.utils.httpx_client import make_httpx_client
-
-        return make_httpx_client(target.proxy_url), True
+def _shared_client():
+    """Existing shared QuotaGuard proxied client (never closed here)."""
     from backend.utils.httpx_client import get_httpx_client
 
-    return get_httpx_client(), False
+    return get_httpx_client()
 
 
-# ---------------------------------------------------------------------------
+# -+
 # Orchestration
 # ---------------------------------------------------------------------------
 
@@ -617,7 +582,7 @@ async def _run_for_target(
         generate_totp(target.totp_secret, timestamp=now_fn())
         return AutoLoginResult(
             status="dry_run",
-            message="PIN/TOTP/proxy configuration is valid", **base,
+            message="PIN/TOTP configuration is valid", **base,
         )
 
     if (
@@ -639,105 +604,99 @@ async def _run_for_target(
             )
 
         http_client = None
-        close_client = False
-        try:
-            if attempt_fn is None:
-                http_client, close_client = _client_for_target(target)
-                from backend.broker.upstox.api.auth_api import request_totp_token
+        if attempt_fn is None:
+            http_client = _shared_client()
+            from backend.broker.upstox.api.auth_api import request_totp_token
 
-                def attempt_fn(tgt: AutoLoginTarget, totp: str) -> dict:  # noqa: F811
-                    return request_totp_token(
-                        http_client, tgt.api_key, tgt.pin, totp
-                    )
-
-            attempt, attempts = await asyncio.to_thread(
-                request_token_with_retries,
-                lambda totp: attempt_fn(target, totp),
-                totp_secret=target.totp_secret,
-                now_fn=now_fn,
-                sleep_fn=sleep_fn,
-            )
-
-            secrets = (target.pin, target.totp_secret, target.api_key,
-                       target.proxy_url)
-            access_token = attempt.get("access_token")
-            if not access_token:
-                category = error_category(
-                    attempt.get("status_code"), attempt.get("error")
-                )
-                message = redact_secrets(
-                    str(attempt.get("error") or "Upstox TOTP login failed"),
-                    secrets,
-                )[:255]
-                logger.error(
-                    "Upstox auto-login failed user=%s category=%s attempts=%d",
-                    target.username, category, attempts,
-                )
-                try:
-                    await (record_failure_fn or _default_record_failure)(
-                        db,
-                        username=target.username,
-                        broker_name=BROKER_NAME,
-                        login_type=LOGIN_TYPE,
-                        failure_reason=f"{category}: {message}",
-                        ip_address="auto-login",
-                    )
-                except Exception:
-                    logger.warning(
-                        "Recording auto-login failure raised", exc_info=True
-                    )
-                return AutoLoginResult(
-                    status="failed", attempts=attempts,
-                    error_category=category, message=message, **base,
+            def attempt_fn(tgt: AutoLoginTarget, totp: str) -> dict:  # noqa: F811
+                return request_totp_token(
+                    http_client, tgt.api_key, tgt.pin, totp
                 )
 
-            if verify_fn is None:
-                if http_client is None:
-                    http_client, close_client = _client_for_target(target)
-                from backend.broker.upstox.api.auth_api import verify_access_token
+        attempt, attempts = await asyncio.to_thread(
+            request_token_with_retries,
+            lambda totp: attempt_fn(target, totp),
+            totp_secret=target.totp_secret,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+        )
 
-                def verify_fn(tgt: AutoLoginTarget, token: str) -> dict:  # noqa: F811
-                    return verify_access_token(http_client, token)
-
-            verification = await asyncio.to_thread(
-                verify_fn, target, access_token
+        secrets = (target.pin, target.totp_secret, target.api_key)
+        access_token = attempt.get("access_token")
+        if not access_token:
+            category = error_category(
+                attempt.get("status_code"), attempt.get("error")
             )
-            verified = bool(verification.get("ok"))
-
-            await (persist_fn or _default_persist)(
-                db,
-                user_id=target.user_id,
-                username=target.username,
-                broker_name=BROKER_NAME,
-                access_token=access_token,
-                login_type=LOGIN_TYPE,
-                ip_address="auto-login",
-                broker_user_id=attempt.get("broker_user_id"),
-                start_master_contract=start_master_contract,
-                activate_broker=target.activate_broker,
+            message = redact_secrets(
+                str(attempt.get("error") or "Upstox TOTP login failed"),
+                secrets,
+            )[:255]
+            logger.error(
+                "Upstox auto-login failed user=%s category=%s attempts=%d",
+                target.username, category, attempts,
             )
-
-            if not verified and verification.get("status_code") == 401:
-                return AutoLoginResult(
-                    status="failed", attempts=attempts,
-                    error_category="verification_failed",
-                    message="Token issued but profile verification returned 401",
-                    verified=False, **base,
+            try:
+                await (record_failure_fn or _default_record_failure)(
+                    db,
+                    username=target.username,
+                    broker_name=BROKER_NAME,
+                    login_type=LOGIN_TYPE,
+                    failure_reason=f"{category}: {message}",
+                    ip_address="auto-login",
                 )
-
-            logger.info(
-                "Upstox auto-login succeeded user=%s attempts=%d verified=%s",
-                target.username, attempts, verified,
-            )
+            except Exception:
+                logger.warning(
+                    "Recording auto-login failure raised", exc_info=True
+                )
             return AutoLoginResult(
-                status="success", attempts=attempts,
-                message="Upstox token generated and stored"
-                + ("" if verified else " (profile verification inconclusive)"),
-                verified=verified, **base,
+                status="failed", attempts=attempts,
+                error_category=category, message=message, **base,
             )
-        finally:
-            if close_client and http_client is not None:
-                http_client.close()
+
+        if verify_fn is None:
+            if http_client is None:
+                http_client = _shared_client()
+            from backend.broker.upstox.api.auth_api import verify_access_token
+
+            def verify_fn(tgt: AutoLoginTarget, token: str) -> dict:  # noqa: F811
+                return verify_access_token(http_client, token)
+
+        verification = await asyncio.to_thread(
+            verify_fn, target, access_token
+        )
+        verified = bool(verification.get("ok"))
+
+        await (persist_fn or _default_persist)(
+            db,
+            user_id=target.user_id,
+            username=target.username,
+            broker_name=BROKER_NAME,
+            access_token=access_token,
+            login_type=LOGIN_TYPE,
+            ip_address="auto-login",
+            broker_user_id=attempt.get("broker_user_id"),
+            start_master_contract=start_master_contract,
+            activate_broker=target.activate_broker,
+        )
+
+        if not verified and verification.get("status_code") == 401:
+            return AutoLoginResult(
+                status="failed", attempts=attempts,
+                error_category="verification_failed",
+                message="Token issued but profile verification returned 401",
+                verified=False, **base,
+            )
+
+        logger.info(
+            "Upstox auto-login succeeded user=%s attempts=%d verified=%s",
+            target.username, attempts, verified,
+        )
+        return AutoLoginResult(
+            status="success", attempts=attempts,
+            message="Upstox token generated and stored"
+            + ("" if verified else " (profile verification inconclusive)"),
+            verified=verified, **base,
+        )
 
 
 async def run_auto_login(
