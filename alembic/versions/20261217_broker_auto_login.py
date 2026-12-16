@@ -1,13 +1,12 @@
 """Per-user Upstox TOTP auto-login columns on broker_configs.
 
 Multi-user: each user opts in from Broker Configuration and supplies
-their own PIN + TOTP secret (+ optional static-IP proxy URL). Values are
+their own PIN + TOTP secret. Values are
 stored Fernet-encrypted, like api_key/api_secret.
 
 * ``auto_login_enabled``    BOOLEAN NOT NULL DEFAULT false
 * ``encrypted_pin``         TEXT NULL
 * ``encrypted_totp_secret`` TEXT NULL
-* ``encrypted_proxy_url``   TEXT NULL
 
 Existing rows default to auto-login off with no credentials, preserving
 current behaviour. The startup micro-migrations in
@@ -39,9 +38,6 @@ _COLUMNS = {
     "encrypted_pin": sa.Column("encrypted_pin", sa.Text(), nullable=True),
     "encrypted_totp_secret": sa.Column(
         "encrypted_totp_secret", sa.Text(), nullable=True
-    ),
-    "encrypted_proxy_url": sa.Column(
-        "encrypted_proxy_url", sa.Text(), nullable=True
     ),
 }
 
