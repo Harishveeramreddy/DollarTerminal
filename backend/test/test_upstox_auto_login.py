@@ -30,7 +30,6 @@ from backend.services.upstox_auto_login import (
     send_alert,
     token_still_valid,
     validate_pin,
-    validate_proxy_url,
 )
 from backend.utils.production_config import validate_production_config
 from backend.utils.redaction import redact_params, redact_secrets
@@ -58,7 +57,6 @@ def make_target(**overrides) -> AutoLoginTarget:
         "api_key": "fake-api-key",
         "pin": FAKE_PIN,
         "totp_secret": RFC_SECRET_B32,
-        "proxy_url": "",
         "config_is_active": True,
         "other_broker_active": False,
         "existing_token_updated_at": None,
@@ -207,27 +205,19 @@ class ConfigTests(unittest.TestCase):
             make_target().validate(
                 global_proxy_configured=False, require_proxy=True
             )
-        # Per-user proxy satisfies the requirement; so does the
+        # Shared proxy satisfies the requirement; so does the
         # local-testing escape hatch.
-        make_target(proxy_url="http://u:p@proxy.example:9293").validate(
-            global_proxy_configured=False, require_proxy=True
+        make_target().validate(
+            global_proxy_configured=True, require_proxy=True
         )
         make_target().validate(
             global_proxy_configured=False, require_proxy=False
         )
 
-    def test_validate_pin_and_proxy_url(self):
+    def test_validate_pin(self):
         self.assertEqual(validate_pin(" 123456 "), "123456")
         with self.assertRaises(AutoLoginConfigError):
             validate_pin("12345a")
-        self.assertEqual(
-            validate_proxy_url("http://u:p@host.example:9293"),
-            "http://u:p@host.example:9293",
-        )
-        for bad in ("host.example:9293", "ftp://host.example:21",
-                    "http://host.example", ""):
-            with self.assertRaises(AutoLoginConfigError):
-                validate_proxy_url(bad)
 
     def test_production_validation(self):
         good = {
@@ -308,9 +298,9 @@ class ResolveAutoLoginValuesTests(unittest.TestCase):
     def _resolve(self, existing=None, **overrides):
         values = {
             "broker_name": "upstox", "pin": None, "totp_secret": None,
-            "proxy_url": None, "auto_login_enabled": None,
+            "auto_login_enabled": None,
             "clear_pin": False, "clear_totp_secret": False,
-            "clear_proxy_url": False, "existing": existing,
+            "existing": existing,
             "encrypt_fn": lambda v: f"enc({v})",
         }
         values.update(overrides)
@@ -323,16 +313,15 @@ class ResolveAutoLoginValuesTests(unittest.TestCase):
             self._resolve(auto_login_enabled=True, pin=FAKE_PIN)
         values = self._resolve(
             auto_login_enabled=True, pin=FAKE_PIN, totp_secret=RFC_SECRET_B32,
-            proxy_url="http://u:p@proxy.example:9293",
         )
         self.assertTrue(values["auto_login_enabled"])
         self.assertEqual(values["encrypted_pin"], f"enc({FAKE_PIN})")
-        self.assertTrue(values["encrypted_proxy_url"].startswith("enc("))
+        self.assertNotIn("encrypted_" + "proxy" + "_url", values)
 
     def test_empty_keeps_existing_and_clear_disables(self):
         existing = SimpleNamespace(
             auto_login_enabled=True, encrypted_pin="enc-pin",
-            encrypted_totp_secret="enc-totp", encrypted_proxy_url="enc-proxy",
+            encrypted_totp_secret="enc-totp",
         )
         kept = self._resolve(existing=existing)
         self.assertEqual(kept["encrypted_pin"], "enc-pin")
@@ -340,9 +329,6 @@ class ResolveAutoLoginValuesTests(unittest.TestCase):
         cleared = self._resolve(existing=existing, clear_pin=True)
         self.assertIsNone(cleared["encrypted_pin"])
         self.assertFalse(cleared["auto_login_enabled"])
-        cleared_proxy = self._resolve(existing=existing, clear_proxy_url=True)
-        self.assertIsNone(cleared_proxy["encrypted_proxy_url"])
-        self.assertTrue(cleared_proxy["auto_login_enabled"])
 
     def test_non_upstox_rejected_and_bad_values_rejected(self):
         self.assertEqual(
@@ -489,11 +475,9 @@ class SchemaAndMigrationTests(unittest.TestCase):
         import pathlib
         text = pathlib.Path("backend/schemas/broker.py").read_text()
         response = text.split("class BrokerConfigResponse")[1].split("class ")[0]
-        for forbidden in ("    pin:", "    totp_secret:", "    proxy_url:",
-                          "encrypted_"):
+        for forbidden in ("    pin:", "    totp_secret:", "encrypted_"):
             self.assertNotIn(forbidden, response)
-        for flag in ("has_pin", "has_totp_secret", "has_proxy_url",
-                     "auto_login_enabled"):
+        for flag in ("has_pin", "has_totp_secret", "auto_login_enabled"):
             self.assertIn(flag, response)
 
     def test_migration_and_model_columns_present(self):
@@ -506,10 +490,30 @@ class SchemaAndMigrationTests(unittest.TestCase):
         model = pathlib.Path("backend/models/broker_config.py").read_text()
         startup = pathlib.Path("backend/utils/schema_migrations.py").read_text()
         for column in ("auto_login_enabled", "encrypted_pin",
-                       "encrypted_totp_secret", "encrypted_proxy_url"):
+                       "encrypted_totp_secret"):
             self.assertIn(column, migration)
             self.assertIn(column, model)
             self.assertIn(column, startup)
+
+    def test_no_per_user_proxy_fields_remain(self):
+        import pathlib
+        forbidden = ("encrypted_" + "proxy" + "_url",
+                     "has_" + "proxy" + "_url",
+                     "clear_" + "proxy" + "_url",
+                     "    " + "proxy" + "_url")
+        for path in ("backend/models/broker_config.py",
+                     "backend/schemas/broker.py",
+                     "backend/routers/broker_config.py",
+                     "backend/services/upstox_auto_login.py",
+                     "backend/utils/schema_migrations.py",
+                     "alembic/versions/20261217_broker_auto_login.py",
+                     "frontend/src/types/broker.ts",
+                     "frontend/src/api/broker.ts",
+                     "frontend/src/pages/BrokerConfig.tsx",
+                     "docs/upstox-auto-login.md"):
+            text = pathlib.Path(path).read_text()
+            for term in forbidden:
+                self.assertNotIn(term, text, f"{term} in {path}")
 
     def test_no_per_user_env_secrets_remain(self):
         import pathlib
