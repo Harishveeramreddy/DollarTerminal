@@ -1,4 +1,5 @@
 import logging
+from threading import Thread
 from urllib.parse import quote, urlparse, urlunparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -9,17 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.config import get_settings
 from backend.dependencies import get_db, get_current_user
 from backend.models.user import User
+from backend.models.auth import BrokerAuth
 from backend.models.broker_config import BrokerConfig
-from backend.models.audit import ActiveSession
+from backend.models.audit import LoginAttempt, ActiveSession
 from backend.schemas.broker import AngelLoginPayload
-from backend.security import decrypt_value, create_access_token
-from backend.services.broker_auth_service import (
-    persist_broker_token,
-    record_login_failure,
-    start_master_contract_download as _start_master_contract_download,
-)
+from backend.security import encrypt_value, decrypt_value, create_access_token
 from backend.utils.plugin_loader import get_plugin_info, get_broker_module
-from backend.utils.redaction import redact_params
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -233,6 +229,34 @@ async def angel_login(
     return {"status": "success", "broker": "angel"}
 
 
+def _start_master_contract_download(broker_name: str, auth_token: str):
+    """Start master contract download in a background thread after broker login."""
+    from backend.services.symbol_service import download_master_contracts
+    from backend.services.master_contract_status import set_downloading, set_success, set_error
+
+    def _background():
+        try:
+            set_downloading(broker_name)
+            result = download_master_contracts(broker_name, auth_token=auth_token)
+            logger.info("Master contract download result for %s: %s", broker_name, result)
+            if result.get("status") == "running":
+                return
+            if result.get("status") == "success":
+                set_success(broker_name, result.get("count", 0))
+                # Reload symbol cache after successful download
+                import asyncio
+                from backend.broker.upstox.mapping.order_data import _load_symbol_cache
+                asyncio.run(_load_symbol_cache())
+            else:
+                set_error(broker_name, result.get("message", "Unknown error"))
+        except Exception as e:
+            logger.error("Background master contract download failed for %s: %s", broker_name, e)
+            set_error(broker_name, str(e))
+
+    thread = Thread(target=_background, daemon=True)
+    thread.start()
+
+
 async def _finalize_broker_auth(
     broker_name: str,
     code_or_token: str,
@@ -278,25 +302,54 @@ async def _finalize_broker_auth(
         return None, f"module_error: {e}"
 
     if not access_token:
-        await record_login_failure(
-            db,
+        db.add(LoginAttempt(
             username=username,
-            broker_name=broker_name,
-            login_type="oauth",
-            failure_reason=error,
             ip_address=request.client.host if request.client else "unknown",
-        )
+            status="failed",
+            login_type="oauth",
+            broker=broker_name,
+            failure_reason=error,
+        ))
+        await db.commit()
         return None, error or "auth_failed"
 
-    await persist_broker_token(
-        db,
-        user_id=user_id,
-        username=username,
-        broker_name=broker_name,
-        access_token=access_token,
-        login_type="oauth",
-        ip_address=request.client.host if request.client else "unknown",
+    # Upsert BrokerAuth
+    result = await db.execute(
+        select(BrokerAuth).where(
+            BrokerAuth.user_id == user_id,
+            BrokerAuth.broker_name == broker_name,
+        )
     )
+    existing_auth = result.scalar_one_or_none()
+    encrypted_token = encrypt_value(access_token)
+
+    if existing_auth:
+        existing_auth.access_token = encrypted_token
+        existing_auth.is_revoked = False
+    else:
+        db.add(BrokerAuth(
+            user_id=user_id,
+            broker_name=broker_name,
+            access_token=encrypted_token,
+        ))
+
+    # Mark this broker active, deactivate others
+    result = await db.execute(
+        select(BrokerConfig).where(BrokerConfig.user_id == user_id)
+    )
+    for cfg in result.scalars().all():
+        cfg.is_active = (cfg.broker_name == broker_name)
+
+    db.add(LoginAttempt(
+        username=username,
+        ip_address=request.client.host if request.client else "unknown",
+        status="success",
+        login_type="oauth",
+        broker=broker_name,
+    ))
+    await db.commit()
+
+    _start_master_contract_download(broker_name, access_token)
 
     # Re-issue the JWT with the broker claim, preserving existing
     # ActiveSession.session_token as `jti` so the user's server-side
@@ -348,8 +401,8 @@ async def _handle_oauth_callback(
     logger.info("=== OAuth callback START for %s ===", broker_name)
     logger.info("code_or_token present: %s", bool(code_or_token))
     logger.info("state present: %s", bool(state))
-    # Never log raw callback params: they carry the OAuth code and state JWT.
-    logger.info("query params (redacted): %s", redact_params(dict(request.query_params)))
+    logger.info("all query params: %s", dict(request.query_params))
+    logger.info("cookies: %s", list(request.cookies.keys()))
     logger.info("redirect base resolved to %s (request host=%s)", frontend_base, request.url.hostname)
 
     # Identify user from JWT cookie, OAuth state, or pending-oauth fallback

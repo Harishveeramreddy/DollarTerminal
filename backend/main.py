@@ -130,32 +130,6 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Strategy engine startup failed")
 
-    # Upstox TOTP auto-login: Mon-Fri 08:50 IST, gated by
-    # UPSTOX_AUTO_LOGIN_ENABLED. Shares the strategy APScheduler instance
-    # when available; otherwise runs its own so a strategy-startup failure
-    # cannot silently disable broker login. See docs/upstox-auto-login.md
-    # for the free-tier sleep caveat and Render Cron alternative.
-    auto_login_scheduler = None
-    try:
-        from backend.services.upstox_auto_login import (
-            AutoLoginSettings,
-            register_auto_login_job,
-        )
-        from backend.strategy import scheduler as strategy_scheduler
-
-        auto_login_settings = AutoLoginSettings.from_settings(settings)
-        if auto_login_settings.enabled:
-            scheduler = strategy_scheduler.get_scheduler()
-            if scheduler is None:
-                from apscheduler.schedulers.asyncio import AsyncIOScheduler
-
-                auto_login_scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
-                auto_login_scheduler.start()
-                scheduler = auto_login_scheduler
-            register_auto_login_job(scheduler, auto_login_settings)
-    except Exception:
-        logger.exception("Upstox auto-login scheduler registration failed")
-
     # Load broker plugins
     plugins = load_all_plugins()
     logger.info("Loaded %d broker plugins: %s", len(plugins), list(plugins.keys()))
@@ -216,8 +190,6 @@ async def lifespan(app: FastAPI):
         )
 
         strategy_scheduler.stop()
-        if auto_login_scheduler is not None:
-            auto_login_scheduler.shutdown(wait=False)
         strategy_tick_feed.shutdown()
         await strategy_tick_processor.stop()
         await strategy_checkpoint.stop()
