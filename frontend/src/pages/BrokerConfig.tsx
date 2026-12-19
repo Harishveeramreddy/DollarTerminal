@@ -6,7 +6,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Switch } from "@/components/ui/switch";
 import { listBrokers, getBrokerCredentials, saveBrokerCredentials } from "@/api/broker";
 import type { BrokerConfigData } from "@/types/broker";
 
@@ -86,14 +85,6 @@ export default function BrokerConfig() {
   const [apiSecret, setApiSecret] = useState("");
   const [redirectUrl, setRedirectUrl] = useState("");
   const [clientId, setClientId] = useState("");
-  // Upstox auto-login (write-only secrets; API returns status flags only)
-  const [autoLoginEnabled, setAutoLoginEnabled] = useState(false);
-  const [pin, setPin] = useState("");
-  const [totpSecret, setTotpSecret] = useState("");
-  const [hasPin, setHasPin] = useState(false);
-  const [hasTotpSecret, setHasTotpSecret] = useState(false);
-  const [clearPin, setClearPin] = useState(false);
-  const [clearTotpSecret, setClearTotpSecret] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const queryClient = useQueryClient();
@@ -114,41 +105,22 @@ export default function BrokerConfig() {
     setError("");
     getBrokerCredentials(selectedBroker)
       .then((creds) => {
-        // Secrets are never returned; blank means "keep saved value".
-        setApiKey("");
-        setApiSecret("");
+        setApiKey(creds.api_key || "");
+        setApiSecret(creds.api_secret || "");
         setRedirectUrl(creds.redirect_url || "");
         setClientId(creds.client_id || "");
-        setAutoLoginEnabled(creds.auto_login_enabled ?? false);
-        setHasPin(creds.has_pin ?? false);
-        setHasTotpSecret(creds.has_totp_secret ?? false);
-        setPin("");
-        setTotpSecret("");
-        setClearPin(false);
-        setClearTotpSecret(false);
       })
       .catch(() => {
         setApiKey("");
         setApiSecret("");
         setRedirectUrl("");
         setClientId("");
-        setAutoLoginEnabled(false);
-        setHasPin(false);
-        setHasTotpSecret(false);
-        setPin("");
-        setTotpSecret("");
-        setClearPin(false);
-        setClearTotpSecret(false);
       });
   }, [selectedBroker]);
 
   const saveMutation = useMutation({
     mutationFn: (data: BrokerConfigData) => saveBrokerCredentials(data),
     onSuccess: () => {
-      setPin("");
-      setTotpSecret("");
-      setClearPin(false);
-      setClearTotpSecret(false);
       setMessage("Broker credentials saved successfully.");
       setError("");
       queryClient.invalidateQueries({ queryKey: ["brokers"] });
@@ -177,30 +149,12 @@ export default function BrokerConfig() {
       setError(`${help.clientIdLabel} is required for ${selectedBroker}.`);
       return;
     }
-    const isUpstox = selectedBroker === "upstox";
-    if (
-      isUpstox &&
-      autoLoginEnabled &&
-      (!(hasPin || pin.trim()) || !(hasTotpSecret || totpSecret.trim()))
-    ) {
-      setError("Auto-login requires both your Upstox PIN and TOTP secret/setup key.");
-      return;
-    }
     saveMutation.mutate({
       broker: selectedBroker,
       api_key: apiKey,
       api_secret: help.showApiSecret ? apiSecret : "",
       redirect_url: help.showRedirect ? redirectUrl : "",
       client_id: help.showClientId ? clientId.trim() : undefined,
-      ...(isUpstox
-        ? {
-            pin: pin.trim() || undefined,
-            totp_secret: totpSecret.trim() || undefined,
-            auto_login_enabled: autoLoginEnabled,
-            clear_pin: clearPin,
-            clear_totp_secret: clearTotpSecret,
-          }
-        : {}),
     });
   };
 
@@ -345,99 +299,6 @@ export default function BrokerConfig() {
                       {help.redirectHint}
                       {isConfigured ? ` ${keepHint}` : ""}
                     </p>
-                  </div>
-                )}
-
-
-                {selectedBroker === "upstox" && (
-                  <div className="space-y-4 rounded-md border border-border p-4">
-                    <div className="flex items-center justify-between gap-4">
-                      <div>
-                        <Label htmlFor="auto-login">Daily auto-login (08:50 IST)</Label>
-                        <p className="text-xs text-muted-foreground">
-                          Log in to Upstox automatically every weekday using
-                          your PIN + authenticator secret. Both are stored
-                          encrypted and never shown again. Anyone with access
-                          to this server could log in as you — only enable
-                          if you accept that. The admin master switch must
-                          also be on.
-                        </p>
-                      </div>
-                      <Switch
-                        id="auto-login"
-                        checked={autoLoginEnabled}
-                        onCheckedChange={setAutoLoginEnabled}
-                      />
-                    </div>
-
-                    <div className="space-y-2">
-                      <Label htmlFor="upstox-pin">
-                        Upstox PIN {hasPin ? "(configured)" : "(not configured)"}
-                      </Label>
-                      <Input
-                        id="upstox-pin"
-                        type="password"
-                        inputMode="numeric"
-                        autoComplete="off"
-                        maxLength={6}
-                        value={pin}
-                        onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
-                        placeholder={hasPin ? "Leave blank to keep saved PIN" : "6-digit PIN"}
-                        disabled={clearPin}
-                      />
-                      {hasPin && (
-                        <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                          <input
-                            type="checkbox"
-                            checked={clearPin}
-                            onChange={(e) => {
-                              setClearPin(e.target.checked);
-                              if (e.target.checked) setAutoLoginEnabled(false);
-                            }}
-                          />
-                          Remove saved PIN (also turns auto-login off)
-                        </label>
-                      )}
-                    </div>
-
-                    <div className="space-y-2">
-                      <Label htmlFor="totp-secret">
-                        TOTP secret / setup key{" "}
-                        {hasTotpSecret ? "(configured)" : "(not configured)"}
-                      </Label>
-                      <Input
-                        id="totp-secret"
-                        type="password"
-                        autoComplete="off"
-                        value={totpSecret}
-                        onChange={(e) => setTotpSecret(e.target.value)}
-                        placeholder={
-                          hasTotpSecret
-                            ? "Leave blank to keep saved secret"
-                            : "Setup key shown when enabling TOTP in Upstox"
-                        }
-                        disabled={clearTotpSecret}
-                      />
-                      <p className="text-xs text-muted-foreground">
-                        Enable TOTP in Upstox first (Profile → Time-based OTP),
-                        then copy the setup key ("Unable to scan? Copy the
-                        key"). This is not the 6-digit code.
-                      </p>
-                      {hasTotpSecret && (
-                        <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                          <input
-                            type="checkbox"
-                            checked={clearTotpSecret}
-                            onChange={(e) => {
-                              setClearTotpSecret(e.target.checked);
-                              if (e.target.checked) setAutoLoginEnabled(false);
-                            }}
-                          />
-                          Remove saved TOTP secret (also turns auto-login off)
-                        </label>
-                      )}
-                    </div>
-
                   </div>
                 )}
 
