@@ -6,6 +6,11 @@ in-memory cache avoids a DB hit on every order-path call; the cache is
 invalidated whenever the mode is written, so all workers inside this process
 see the change on the next request.
 
+Fail-safe default: a missing row, an invalid stored value, or an
+unreachable DB all resolve to ``"sandbox"`` — never ``"live"``. Live
+trading requires an explicit, valid ``"live"`` row in the DB; an
+existing valid row (including ``"live"``) is always respected as-is.
+
 Read path is sync-friendly (async function but pure DB lookup + cache). The
 dispatch helper :func:`dispatch_by_mode` is the one all order services will
 call to branch between live broker API and sandbox simulated engine.
@@ -59,15 +64,11 @@ def invalidate_cache() -> None:
 
 def get_trading_mode_sync() -> str:
     """Sync counterpart of :func:`get_trading_mode` for use from sync service
-    code (existing place_order_service etc.). Reads cache only — if the cache
-    is cold it falls back to ``"live"`` rather than opening a DB connection
-    from sync context. Acceptable because the cache is populated on the first
-    async read (dashboard load, ``GET /web/trading-mode`` from the UI) and
-    stays warm for 10 s.
-
-    If you need an authoritative read from sync context, use the sync
-    SQLAlchemy engine in :mod:`backend.sandbox._db` — but for dispatch
-    decisions the cache is fine.
+    code (existing place_order_service etc.). Reads the cache first; on a
+    cold cache it does a sync DB read. A missing row, an invalid stored
+    value, or an unreachable DB all fall back to ``"sandbox"`` (fail-safe:
+    live requires an explicit valid ``"live"`` row, which is respected
+    as-is).
     """
     now = time.monotonic()
     with _cache_lock:
@@ -84,21 +85,26 @@ def get_trading_mode_sync() -> str:
             row = db.execute(
                 _select(AppSettings).where(AppSettings.key == TRADING_MODE_KEY)
             ).scalar_one_or_none()
-            value = row.value if row else TRADING_MODE_LIVE
+            value = row.value if row else TRADING_MODE_SANDBOX
             if value not in VALID_TRADING_MODES:
-                value = TRADING_MODE_LIVE
+                logger.warning(
+                    "Invalid trading_mode %r in DB — treating as sandbox", value,
+                )
+                value = TRADING_MODE_SANDBOX
             _set_cache(value)
             return value
     except Exception:
-        return TRADING_MODE_LIVE
+        logger.exception("Failed to read trading_mode; defaulting to sandbox")
+        return TRADING_MODE_SANDBOX
 
 
 async def get_trading_mode(db: AsyncSession | None = None) -> str:
     """Return the current mode (``"live"`` or ``"sandbox"``).
 
-    Falls back to ``"live"`` if the row is missing or the DB is unreachable —
-    "live" is the safe default because the caller will reach the broker API
-    which will reject unauthenticated requests anyway.
+    Falls back to ``"sandbox"`` if the row is missing, holds an invalid
+    value, or the DB is unreachable — sandbox is the fail-safe default,
+    so a fresh/broken install can never place real orders by accident.
+    An existing valid row (including ``"live"``) is respected as-is.
     """
     now = time.monotonic()
     with _cache_lock:
@@ -111,10 +117,10 @@ async def get_trading_mode(db: AsyncSession | None = None) -> str:
                 select(AppSettings).where(AppSettings.key == TRADING_MODE_KEY)
             )
         ).scalar_one_or_none()
-        value = row.value if row else TRADING_MODE_LIVE
+        value = row.value if row else TRADING_MODE_SANDBOX
         if value not in VALID_TRADING_MODES:
-            logger.warning("Invalid trading_mode %r in DB — treating as live", value)
-            value = TRADING_MODE_LIVE
+            logger.warning("Invalid trading_mode %r in DB — treating as sandbox", value)
+            value = TRADING_MODE_SANDBOX
         return value
 
     try:
@@ -124,8 +130,8 @@ async def get_trading_mode(db: AsyncSession | None = None) -> str:
             async with async_session() as s:
                 mode = await _load(s)
     except Exception:
-        logger.exception("Failed to read trading_mode; defaulting to live")
-        return TRADING_MODE_LIVE
+        logger.exception("Failed to read trading_mode; defaulting to sandbox")
+        return TRADING_MODE_SANDBOX
 
     _set_cache(mode)
     return mode
