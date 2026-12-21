@@ -25,6 +25,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from backend.events.strategy_events import (
+    StrategySignalEvent,
+    sanitize_signal_kind,
+    sanitize_signal_payload,
+)
 from backend.services.market_data_cache import get_ltp_value
 from backend.strategy.order_dispatch import dispatch_order
 from backend.strategy import python_market
@@ -221,6 +226,17 @@ _ALLOWED_IMPORTS = frozenset({
     "statistics", "time", "typing", "itertools", "functools",
 })
 
+# Exactly one first-party module may be imported by strategy code: the
+# pure, I/O-free 9-21 EMA structure detector shared by paper/backtest/live.
+# Everything else under backend.* stays blocked.
+_ALLOWED_MODULES = frozenset({"backend.strategy.structure_921"})
+
+
+def _import_allowed(name: str) -> bool:
+    if name in _ALLOWED_MODULES:
+        return True
+    return (name or "").split(".", 1)[0] in _ALLOWED_IMPORTS
+
 _SAFE_BUILTINS: dict[str, Any] = {
     "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
     "enumerate": enumerate, "float": float, "int": int,
@@ -241,8 +257,7 @@ class StrategyCodeError(ValueError):
 
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    root = (name or "").split(".", 1)[0]
-    if root not in _ALLOWED_IMPORTS:
+    if not _import_allowed(name or ""):
         raise ImportError(
             f"Import of {name!r} is not allowed in strategy code. "
             f"Allowed: {sorted(_ALLOWED_IMPORTS)}"
@@ -267,16 +282,14 @@ def _compile_strategy_class(source: str) -> type:
         # so ``os.system`` cannot sneak in via ``from os import system``.
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                if root not in _ALLOWED_IMPORTS:
+                if not _import_allowed(alias.name):
                     raise StrategyCodeError(
                         f"Import of {alias.name!r} is not allowed"
                     )
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 raise StrategyCodeError("Relative imports are not allowed")
-            root = (node.module or "").split(".", 1)[0]
-            if root not in _ALLOWED_IMPORTS:
+            if not _import_allowed(node.module or ""):
                 raise StrategyCodeError(
                     f"Import from {node.module!r} is not allowed"
                 )
@@ -330,6 +343,7 @@ class StrategyContext(IndicatorMixin):
         self._pending_orders: list[dict[str, Any]] = []
         self._pending_subs: list[tuple[str, str]] = []
         self._logs: list[str] = []
+        self._signal_events: list[dict[str, Any]] = []
         self._flatten = False
         self._bars: dict[str, dict[str, Any]] = {}
         self._chain_cache: tuple[float, str, Optional[dict[str, Any]]] | None = None
@@ -521,6 +535,39 @@ class StrategyContext(IndicatorMixin):
             self._chain_cache = (now, cache_key, pick)
         return pick
 
+    def atm(
+        self,
+        option_type: str,
+        expiry: str = "current_week",
+        strike_count: int = 40,
+    ) -> Optional[dict[str, Any]]:
+        """ATM CE or PE (weekly by default) with a usable premium.
+
+        Same pick shape as :meth:`nearest_itm` plus ISO ``expiry_date``
+        and ``bid``/``ask`` when quoted; ``moneyness="ATM"``,
+        ``selection="atm"``. Returns ``None`` when the chain is
+        unavailable or the ATM leg is unpriced.
+        """
+        now = time.time()
+        cache_key = f"atm:{option_type}:{expiry}:{strike_count}"
+        if self._chain_cache and (now - self._chain_cache[0]) < python_market._CHAIN_TTL_SEC:
+            if self._chain_cache[1] == cache_key:
+                return self._chain_cache[2]
+        pick = python_market.fetch_atm(
+            underlying=self.underlying,
+            underlying_exchange=self.underlying_exchange,
+            option_type=option_type,
+            expiry_rank=expiry,
+            strike_count=strike_count,
+            auth_token=self.auth_token,
+            broker=self.broker,
+            config=self.config,
+        )
+        # Like nearest_itm: never pin a miss for the whole TTL.
+        if pick is not None:
+            self._chain_cache = (now, cache_key, pick)
+        return pick
+
     def available_cash(self) -> float:
         """Available cash for this run (sandbox ledger or live broker)."""
         live = _runs.get(self._run_id) if self._run_id is not None else None
@@ -583,6 +630,29 @@ class StrategyContext(IndicatorMixin):
     def log(self, message: str) -> None:
         self._logs.append(str(message))
         logger.info("strategy[%s]: %s", self.underlying, message)
+
+    def signal_event(
+        self,
+        kind: str,
+        payload: Optional[dict[str, Any]] = None,
+        message: str = "",
+    ) -> None:
+        """Queue a structured signal event for the audit trail.
+
+        Flushed by the runner after the current hook (on_start / on_tick
+        / on_stop) onto the event bus as topic ``strategy.<kind>``, so
+        ``kind`` lands verbatim in ``SmStrategyEvent.kind`` — e.g.
+        ``ctx.signal_event("ema921_trigger", {"spot": 25123.4}, "...")``.
+        Kind is normalized to ``[a-z0-9_]`` (max 40 chars); payload is
+        coerced to JSON-safe data and secret-looking keys are dropped.
+        Never put credentials in the payload.
+        """
+        clean_payload = sanitize_signal_payload(payload or {})
+        self._signal_events.append({
+            "kind": sanitize_signal_kind(kind),
+            "payload": clean_payload if isinstance(clean_payload, dict) else {"value": clean_payload},
+            "message": str(message or ""),
+        })
 
     def _bar_key(self, symbol: str, exchange: str, interval: str) -> str:
         return f"{str(exchange).upper()}:{str(symbol).upper()}:{interval}"
@@ -742,6 +812,38 @@ def _publish_logs(strategy_id: int, messages: list[str]) -> None:
         }
         buf.append(item)
         broadcast.push_log(int(strategy_id), {"type": "log", **item})
+
+
+def _flush_signal_events(live: _LiveRun, run_id: int) -> None:
+    """Publish queued ``ctx.signal_event`` items on the event bus.
+
+    Topic is ``strategy.<kind>`` (see :class:`StrategySignalEvent`), so
+    the audit subscriber persists kind/payload/message to
+    ``sm_strategy_event`` and the WS subscriber broadcasts it. Bus
+    publish is non-blocking (thread-pool dispatch), like engine.py.
+    """
+    queued = list(live.ctx._signal_events)
+    if not queued:
+        return
+    live.ctx._signal_events.clear()
+    from backend.utils.event_bus import bus
+
+    for item in queued:
+        try:
+            bus.publish(StrategySignalEvent(
+                kind=item.get("kind") or "signal",
+                user_id=live.user_id,
+                strategy_id=live.strategy_id,
+                run_id=run_id,
+                severity="info",
+                message=item.get("message") or "",
+                payload=item.get("payload") or {},
+            ))
+        except Exception:
+            logger.exception(
+                "Failed to publish signal event kind=%s strategy_id=%s",
+                item.get("kind"), live.strategy_id,
+            )
 
 
 def _publish_quote(live: _LiveRun, tick: dict[str, Any]) -> None:
@@ -1124,6 +1226,7 @@ async def _flush(run_id: int) -> dict[str, Any]:
     if not orders and not live.pending_orders:
         _annotate_running_pnl(live, logs)
         _publish_logs(live.strategy_id, logs)
+        _flush_signal_events(live, run_id)
         return {"orders": placed, "subs": subs, "logs": logs}
 
     async with async_session() as db:
@@ -1191,5 +1294,6 @@ async def _flush(run_id: int) -> dict[str, Any]:
 
     _annotate_running_pnl(live, logs)
     _publish_logs(live.strategy_id, logs)
+    _flush_signal_events(live, run_id)
     _publish_mtm(live)
     return {"orders": placed, "subs": subs, "logs": logs}
