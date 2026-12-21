@@ -2,14 +2,34 @@
 
 Honesty rules (do not "make the curve look good"):
 
-* The uploaded ``Strategy`` class is executed. Signals are not re-implemented.
-* A closed bar is only known when the next bar starts. MARKET fills use the
-  next interval **open** of the option. Missing bar → skip, never a guess.
-* Strike selection is strictly ITM (ATM/OTM are never selected):
-  ``ctx.nearest_itm()`` takes the closest ITM strike that has a premium,
-  ``ctx.highest_oi()`` takes the largest **previous session** daily OI.
+* The uploaded ``Strategy`` class is executed as-is — the exact same script
+  as paper/live. Signals are not re-implemented. Spot index bars
+  (``underlying``/``underlying_exchange``, e.g. NIFTY/NSE_INDEX) are replayed
+  as spot ticks alongside the futures ticks when spot history exists, so
+  spot-signal scripts see the same tick symbols as live.
+* Replay ticks are stamped at the bar **close** (``open_ts + interval``) with
+  ``ltp`` = that bar's close, so ``now_ist()``/``on_tick`` never see a close
+  at the bar's open time. ``candles()``/``ltp()``/``bar_asof()`` only expose
+  bars fully closed by ``now_ts`` (``open_ts + interval <= now_ts``).
+* MARKET fills use the first option bar open at/after the signal timestamp
+  (a signal on a bar close fills at the next bar's open), same session only.
+  Missing bar → skip, never a guess (forced flatten/expiry may fall back to
+  the last closed close so a position is never carried overnight silently).
+* Strike selection: ``ctx.nearest_itm()``/``ctx.highest_oi()`` are strictly
+  ITM vs the futures print; ``ctx.atm()`` picks the ATM strike vs the last
+  closed spot close when spot history is available, else the futures close
+  (the basis is recorded on the returned row).
 * Sizing premium is the last option close at or before the signal.
-* Results are **gross** — no brokerage, STT, GST, or extra slippage.
+* **Realistic mode is ON by default**: fills are moved adversely by
+  slippage + half the spread, and brokerage/STT/exchange/GST/stamp/SEBI
+  charges (configurable estimates, see ``BacktestContext._charges``) are
+  deducted from cash on every fill. Trade ``pnl`` is net; ``gross_pnl`` and
+  ``charges`` are kept per trade. Set
+  ``config["backtest"]["realistic"] = False`` for the legacy gross mode —
+  old gross results are NOT comparable to realistic ones; expect realistic
+  P&L to be lower, especially across many small trades.
+* Intrabar SL/target ordering is unknowable from OHLC: ``resolve_intrabar``
+  is pessimistic (stop-loss wins when both are inside one bar).
 * Contracts not in the symbol master / not fetchable are skipped, not interpolated.
 * Lots still open at the **option** expiry (weekly Tuesday for NIFTY
   ``current_week``, otherwise monthly) close at next open, else last close,
@@ -21,6 +41,7 @@ from __future__ import annotations
 
 import calendar
 import logging
+import math
 import re
 import time
 import urllib.parse
@@ -43,8 +64,12 @@ _STRIKE_STEP = {
     "NIFTY": 50, "BANKNIFTY": 100, "FINNIFTY": 50,
     "MIDCPNIFTY": 25, "SENSEX": 100, "BANKEX": 100,
 }
+# Fallback only — the symbol master's lotsize is preferred wherever a
+# contract is in the master. Historical lot-size changes are NOT modelled:
+# a multi-month backtest uses today's master/fallback lot for every month,
+# which over/under-states qty (and P&L) for months traded at a different lot.
 _LOT_FALLBACK = {
-    "NIFTY": 75, "BANKNIFTY": 30, "FINNIFTY": 65,
+    "NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 65,
     "MIDCPNIFTY": 120, "SENSEX": 20, "BANKEX": 30,
 }
 # These indexes no longer list weekly options. A backtest must use the
@@ -434,6 +459,80 @@ def _session_bars(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _bar_closed_by(bar: dict[str, Any], interval: str, asof: float) -> bool:
+    """True only when ``bar`` had fully closed by ``asof`` (no look-ahead).
+
+    The old ``open_ts < asof`` test exposed a still-forming bar's close to
+    any query made inside that bar. Daily bars close at session end, so a
+    daily bar is only visible from the next calendar day.
+    """
+    if (interval or "").strip().lower() in ("d", "1d", "day"):
+        return _ist_date(bar["open_ts"]) < _ist_date(asof)
+    minutes = python_market.interval_minutes(interval)
+    return float(bar["open_ts"]) + minutes * 60 <= float(asof)
+
+
+def resolve_intrabar(
+    bar: dict[str, Any],
+    sl_price: float | None,
+    target_price: float | None,
+    direction: str = "long",
+) -> Optional[str]:
+    """Which of SL/target a single OHLC bar hit first: ``"sl"``/``"target"``/None.
+
+    OHLC cannot reveal the intrabar path, so when both levels are inside the
+    bar's range the stop-loss is assumed to have hit first (pessimistic).
+    Strategies should apply the same ordering on live ticks/candles so
+    backtest and live agree on ambiguous bars.
+    """
+    try:
+        high = float(bar["high"])
+        low = float(bar["low"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (direction or "long").strip().lower() in ("short", "sell", "pe_short"):
+        sl_hit = sl_price is not None and high >= float(sl_price)
+        target_hit = target_price is not None and low <= float(target_price)
+    else:
+        sl_hit = sl_price is not None and low <= float(sl_price)
+        target_hit = target_price is not None and high >= float(target_price)
+    if sl_hit:
+        return "sl"
+    if target_hit:
+        return "target"
+    return None
+
+
+# Realistic-mode cost defaults. Percentages are % of premium turnover.
+# STT 0.1% on the sell side is the current options rate (post Oct-2024);
+# exchange ~0.035% (NSE options), GST 18% on brokerage+exchange+SEBI,
+# stamp 0.003% buy side, SEBI 0.0001% (Rs 10/crore). All are estimates and
+# configurable via config["backtest"]; broker plans differ.
+_COST_DEFAULTS: dict[str, float] = {
+    "slippage_pts": 1.0,
+    "spread_pts": 1.0,
+    "brokerage_per_order": 20.0,
+    "stt_sell_pct": 0.1,
+    "exchange_pct": 0.035,
+    "gst_pct": 18.0,
+    "stamp_buy_pct": 0.003,
+    "sebi_pct": 0.0001,
+}
+
+
+def _backtest_params(config: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Realistic-mode params from ``config["backtest"]`` (default ON)."""
+    raw = (config or {}).get("backtest") if isinstance(config, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    params: dict[str, Any] = {"realistic": bool(raw.get("realistic", True))}
+    for key, default in _COST_DEFAULTS.items():
+        try:
+            params[key] = max(0.0, float(raw.get(key, default)))
+        except (TypeError, ValueError):
+            params[key] = default
+    return params
+
+
 def _fut_from_db(base: str, exchange: str, compact: str) -> Optional[dict[str, Any]]:
     symbol = f"{base}{compact}FUT"
     details = _lookup_option_in_db(symbol, exchange)
@@ -554,6 +653,20 @@ class BacktestContext(IndicatorMixin):
     auth_token: Optional[str] = None
     config: Optional[dict[str, Any]] = None
     fills: list[dict[str, Any]] = field(default_factory=list)
+    # Realistic fills/charges (default ON; see module docstring). Legacy
+    # gross mode: realistic=False reproduces pre-2026-12-21 gross results
+    # except for the tick-timing/look-ahead fixes, which always apply.
+    realistic: bool = True
+    slippage_pts: float = _COST_DEFAULTS["slippage_pts"]
+    spread_pts: float = _COST_DEFAULTS["spread_pts"]
+    brokerage_per_order: float = _COST_DEFAULTS["brokerage_per_order"]
+    stt_sell_pct: float = _COST_DEFAULTS["stt_sell_pct"]
+    exchange_pct: float = _COST_DEFAULTS["exchange_pct"]
+    gst_pct: float = _COST_DEFAULTS["gst_pct"]
+    stamp_buy_pct: float = _COST_DEFAULTS["stamp_buy_pct"]
+    sebi_pct: float = _COST_DEFAULTS["sebi_pct"]
+    total_charges: float = 0.0
+    signal_events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def fills_inline(self) -> bool:
@@ -564,6 +677,51 @@ class BacktestContext(IndicatorMixin):
 
     def pending_orders(self) -> list[dict[str, Any]]:
         return []
+
+    def signal_event(
+        self, kind: str, payload: Optional[dict[str, Any]] = None,
+        message: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Record a strategy signal event (same call paper/live scripts make)."""
+        event = {
+            "kind": str(kind),
+            "payload": dict(payload or {}),
+            "message": message,
+            "ts": int(self.now_ts),
+            "ts_ist": _utc_iso(self.now_ts),
+        }
+        self.signal_events.append(event)
+        return event
+
+    # -- realistic fill model ---------------------------------------------
+    def _adverse_price(self, action: str, raw_px: float) -> float:
+        """Move a fill against the trader by slippage + half-spread.
+
+        Rounded adversely to the 0.05 option tick, floored at one tick.
+        Legacy gross mode returns the raw price unchanged.
+        """
+        px = float(raw_px)
+        if not self.realistic or px <= 0:
+            return px
+        adverse = float(self.slippage_pts) + float(self.spread_pts) / 2.0
+        if action == "BUY":
+            px = math.ceil((px + adverse) / 0.05) * 0.05
+        else:
+            px = math.floor((px - adverse) / 0.05) * 0.05
+        return round(max(0.05, px), 2)
+
+    def _charges(self, action: str, price: float, qty: int) -> float:
+        """Estimated all-in charges for one fill (0 in legacy gross mode)."""
+        if not self.realistic or qty <= 0 or price <= 0:
+            return 0.0
+        turnover = float(price) * int(qty)
+        brokerage = float(self.brokerage_per_order)
+        exchange = turnover * float(self.exchange_pct) / 100.0
+        sebi = turnover * float(self.sebi_pct) / 100.0
+        gst = (brokerage + exchange + sebi) * float(self.gst_pct) / 100.0
+        stt = turnover * float(self.stt_sell_pct) / 100.0 if action == "SELL" else 0.0
+        stamp = turnover * float(self.stamp_buy_pct) / 100.0 if action == "BUY" else 0.0
+        return round(brokerage + exchange + sebi + gst + stt + stamp, 2)
 
     @property
     def entry_hhmm(self) -> int:
@@ -603,14 +761,23 @@ class BacktestContext(IndicatorMixin):
     def candles(
         self, symbol: str, exchange: str, interval: str = "5m", days: int = 5,
     ) -> list[dict[str, Any]]:
+        """Fully closed session bars as of ``now_ts`` (warmup included).
+
+        A bar is visible only once it has closed
+        (``open_ts + interval <= now_ts``); the still-forming bar and any
+        future bar are never returned. ``days`` is advisory — the hub range
+        (which starts before the replay window for warmup) bounds the data.
+        """
         rows = [
             b for b in self.hub.bars(symbol, exchange, interval, self.range_start, self.range_end)
-            if b["open_ts"] < self.now_ts
+            if _bar_closed_by(b, interval, self.now_ts)
         ]
         closed = _session_bars(rows)[-python_market._MAX_CLOSED_BARS:]
-        self._bars[self._bar_key(symbol, exchange, interval)] = {
-            "closed": list(closed), "forming": None,
-        }
+        state = self._bars.setdefault(
+            self._bar_key(symbol, exchange, interval),
+            {"closed": [], "forming": None},
+        )
+        state["closed"] = list(closed)
         return list(closed)
 
     def closed_bars(self, symbol: str, exchange: str, interval: str = "5m") -> list[dict[str, Any]]:
@@ -618,31 +785,74 @@ class BacktestContext(IndicatorMixin):
         return list((state or {}).get("closed") or [])
 
     def on_bar(self, tick: dict[str, Any], interval: str = "5m") -> Optional[dict[str, Any]]:
+        """Feed one replay tick; return the bar it closed, if any.
+
+        Replay ticks are stamped at the bar close, so a tick exactly on a
+        bar boundary closes the bar that ends there. The forming bar is a
+        tick-only placeholder — the real OHLC is substituted from history
+        only at the moment the bar closes, so no future OHLC is ever held
+        in (or leaked through) the forming slot.
+        """
         symbol = str(tick.get("symbol") or "")
         exchange = str(tick.get("exchange") or "")
         if not symbol or not exchange:
             return None
         minutes = python_market.interval_minutes(interval)
+        span = minutes * 60
         try:
             ts_f = float(tick["timestamp"]) if tick.get("timestamp") is not None else self.now_ts
         except (TypeError, ValueError):
             ts_f = self.now_ts
         open_ts = python_market.bar_open_ts(ts_f, minutes)
+        # Tick stamped exactly at a close belongs to the bar ending there.
+        eff_open = open_ts - span if ts_f == open_ts and ts_f > 0 else open_ts
         key = self._bar_key(symbol, exchange, interval)
         state = self._bars.setdefault(key, {"closed": [], "forming": None})
-        preload = self._preloaded_bar(symbol, exchange, interval, open_ts)
         forming = state.get("forming")
         if forming is None:
-            state["forming"] = preload or self._tick_bar(open_ts, tick)
+            forming = self._tick_bar(eff_open, tick)
+            state["forming"] = forming
+        if int(forming["open_ts"]) > eff_open:
             return None
-        if int(forming["open_ts"]) == open_ts:
-            return None
-        closed = dict(forming)
-        state["closed"].append(closed)
-        if len(state["closed"]) > python_market._MAX_CLOSED_BARS:
-            state["closed"] = state["closed"][-python_market._MAX_CLOSED_BARS:]
-        state["forming"] = preload or self._tick_bar(open_ts, tick)
+        if int(forming["open_ts"]) < eff_open and self._preloaded_bar(
+            symbol, exchange, interval, int(forming["open_ts"]),
+        ) is None:
+            # Placeholder for a bar that never traded (e.g. the 15:30 slot
+            # after the last session bar) — discard it across the gap
+            # instead of reporting it as a closed bar next session.
+            forming = self._tick_bar(eff_open, tick)
+            state["forming"] = forming
+        if int(forming["open_ts"]) == eff_open and ts_f < eff_open + span:
+            return None  # still forming
+        # Close the forming bar with its real OHLC (known only now).
+        closed = self._preloaded_bar(
+            symbol, exchange, interval, int(forming["open_ts"]),
+        ) or dict(forming)
+        already = state["closed"] and int(state["closed"][-1]["open_ts"]) == int(closed["open_ts"])
+        if not already:
+            state["closed"].append(closed)
+            if len(state["closed"]) > python_market._MAX_CLOSED_BARS:
+                state["closed"] = state["closed"][-python_market._MAX_CLOSED_BARS:]
+        next_open = int(closed["open_ts"]) + span
+        state["forming"] = self._tick_bar(next_open, tick)
         return closed
+
+    def intrabar_exit(
+        self, symbol: str, exchange: str,
+        sl_price: float | None = None, target_price: float | None = None,
+        direction: str = "long", interval: str | None = None,
+    ) -> Optional[str]:
+        """Pessimistic SL/target check on the last fully closed bar.
+
+        Returns ``"sl"`` when both levels are inside that bar (see
+        ``resolve_intrabar``). The engine cannot know a strategy's SL/target
+        on its own; scripts that want this ordering call this helper (or
+        apply SL-before-target themselves, as the 9-21 script does).
+        """
+        bar = self.bar_asof(symbol, exchange, interval)
+        if bar is None:
+            return None
+        return resolve_intrabar(bar, sl_price, target_price, direction)
 
     def _itm_candidates(
         self, opt_type: str, expiry: str, strike_count: int,
@@ -789,13 +999,86 @@ class BacktestContext(IndicatorMixin):
             return None
         return best
 
+    def atm(
+        self, option_type: str, expiry: str = "current_week",
+        strike_count: int = 40,
+    ) -> Optional[dict[str, Any]]:
+        """ATM CE/PE for the expiry rank, struck off the spot close.
+
+        Reference price is the last fully closed spot close
+        (``underlying``/``underlying_exchange``) at signal time; if spot
+        history is unavailable the futures close is used and
+        ``ref_basis`` says so. Returns None (with a recorded skip) when no
+        reference price or no premium for the ATM contract exists.
+        """
+        opt_type = (option_type or "CE").upper()
+        ref = self._last_close(
+            self.underlying, self.underlying_exchange, self.interval, self.now_ts,
+        )
+        basis = "spot"
+        if ref is None or ref <= 0:
+            ref = self._last_close(
+                self.fut["symbol"], self.fut["exchange"], self.interval, self.now_ts,
+            )
+            basis = "futures"
+        if ref is None or ref <= 0:
+            self._skip("no_reference_price", "cannot pick ATM strike without a spot/futures print")
+            return None
+        strike = float(round(ref / self.strike_step) * self.strike_step)
+        compact = _resolve_option_compact(
+            expiry, _ist_date(self.now_ts), self._listed_expiries,
+            self.fut.get("expiry_compact") or "", self.underlying,
+        )
+        row: Optional[dict[str, Any]] = None
+        for cand in self._universe_for(compact):
+            if cand["option_type"] == opt_type and float(cand["strike"]) == strike:
+                row = dict(cand)
+                break
+        if row is None:
+            row = {
+                "symbol": _option_symbol(self.underlying, compact, strike, opt_type),
+                "strike": strike, "option_type": opt_type,
+                "lotsize": int(self.fut.get("lotsize") or _LOT_FALLBACK.get(self.underlying, 1)),
+                "exchange": self.opt_exchange,
+            }
+        ltp = self._last_close(row["symbol"], row["exchange"], self.interval, self.now_ts)
+        if not ltp or float(ltp) <= 0:
+            self._skip(
+                "no_option_premium",
+                f"ATM {opt_type} {row['symbol']} has no close at or before the signal bar",
+            )
+            return None
+        exp_date = _parse_expiry_date(compact)
+        return {
+            **row, "ltp": ltp,
+            "oi": self._prev_session_oi(row, _ist_date(self.now_ts)) or 0,
+            "expiry": compact,
+            "expiry_date": exp_date.isoformat() if exp_date else None,
+            "atm_strike": strike, "spot": ref, "ref_price": ref,
+            "ref_basis": basis, "moneyness": "ATM", "selection": "atm",
+        }
+
     def available_cash(self) -> float:
         return max(0.0, float(self.cash))
 
     def size_lots(self, premium: float, lotsize: int, fraction: float = 0.8) -> dict[str, Any]:
-        return python_market.size_lots(
-            available=self.available_cash(), premium=premium, lotsize=lotsize, fraction=fraction,
+        # Realistic mode sizes on the expected all-in cost per unit
+        # (premium + adverse slippage/spread + buy charges) so the fill
+        # does not breach the capital fraction or fail on cash.
+        effective = float(premium or 0)
+        if self.realistic and effective > 0:
+            lot = max(1, int(lotsize or 1))
+            effective = (
+                self._adverse_price("BUY", effective)
+                + self._charges("BUY", effective, lot) / lot
+            )
+        sized = python_market.size_lots(
+            available=self.available_cash(), premium=effective,
+            lotsize=lotsize, fraction=fraction,
         )
+        sized["premium"] = float(premium or 0)
+        sized["effective_premium"] = round(effective, 2)
+        return sized
 
     def position(self, symbol: str | None = None, exchange: str | None = None) -> Any:
         if symbol is None:
@@ -841,13 +1124,11 @@ class BacktestContext(IndicatorMixin):
     def bar_asof(
         self, symbol: str, exchange: str, interval: str | None = None,
     ) -> Optional[dict[str, Any]]:
-        """Last fully closed bar of ``symbol`` (open_ts < now). No look-ahead."""
+        """Last fully closed bar of ``symbol`` as of now. No look-ahead."""
+        iv = interval or self.interval
         last = None
-        for b in self.hub.bars(
-            symbol, exchange, interval or self.interval,
-            self.range_start, self.range_end,
-        ):
-            if b["open_ts"] < self.now_ts:
+        for b in self.hub.bars(symbol, exchange, iv, self.range_start, self.range_end):
+            if _bar_closed_by(b, iv, self.now_ts):
                 last = b
             else:
                 break
@@ -893,10 +1174,16 @@ class BacktestContext(IndicatorMixin):
         for (exch, sym), qty in list(self.net.items()):
             if qty == 0:
                 continue
-            px = self._next_open(sym, exch, self.now_ts)
-            used = reason
-            if px is None:
-                px = self._last_close(sym, exch, self.interval, self.now_ts)
+            action = "SELL" if qty > 0 else "BUY"
+            if self._next_open_bar(sym, exch, self.now_ts) is not None:
+                # Normal next-open fill (adverse price + charges apply).
+                self._fill(action, sym, exch, abs(qty), reason=reason)
+                continue
+            # Settlement fallback: last closed close, else intrinsic vs
+            # futures. No slippage/spread on a cash settlement, but
+            # charges still apply (STT estimate on the settled value).
+            px = self._last_close(sym, exch, self.interval, self.now_ts)
+            used = reason + " (last close)"
             if px is None and fut_px is not None:
                 px = self._intrinsic(sym, fut_px)
                 used = reason + " (intrinsic vs futures close)"
@@ -907,7 +1194,7 @@ class BacktestContext(IndicatorMixin):
                 )
                 self.net[(exch, sym)] = 0
                 continue
-            self._fill("SELL" if qty > 0 else "BUY", sym, exch, abs(qty), price=px, reason=used)
+            self._fill(action, sym, exch, abs(qty), price=px, reason=used, settlement=True)
 
     def mark_equity(self) -> None:
         mtm = 0.0
@@ -933,20 +1220,39 @@ class BacktestContext(IndicatorMixin):
     def _fill(
         self, action: str, symbol: str, exchange: str, qty: int,
         price: float | None = None, reason: str = "signal",
+        settlement: bool = False,
     ) -> None:
+        """Execute a simulated fill.
+
+        Timing: without an explicit ``price`` the fill is the first option
+        bar open at/after ``now_ts`` in the same session — a signal made on
+        a bar close therefore fills at the next bar's open, never at the
+        signal bar's close/open. An explicit ``price`` (stop-loss level or
+        expiry settlement) fills at ``now_ts``; realistic mode still moves
+        it adversely unless ``settlement`` (cash-settled expiry).
+        Charges are deducted from cash on every fill in realistic mode.
+        """
         if qty <= 0:
             return
         symbol, exchange = symbol.upper(), exchange.upper()
-        fill_px, fill_ts = price, self.now_ts
-        if fill_px is None:
+        raw_px, fill_ts = price, self.now_ts
+        if raw_px is None:
             nxt = self._next_open_bar(symbol, exchange, self.now_ts)
-            if nxt is None:
+            if nxt is not None:
+                raw_px, fill_ts = nxt
+            elif reason != "signal":
+                # Forced exit with no later bar this session: fill at the
+                # last closed close rather than carrying overnight.
+                last = self._last_close(symbol, exchange, self.interval, self.now_ts)
+                if last:
+                    raw_px, fill_ts = last, self.now_ts
+                    reason = reason + " (last close, no next bar)"
+            if raw_px is None:
                 self._skip(
                     "no_next_bar",
                     f"{action} {qty} {symbol} skipped — no next {self.interval} open after the signal",
                 )
                 return
-            fill_px, fill_ts = nxt
         if action == "BUY" and reason == "signal":
             fill_hhmm = self._hhmm(float(fill_ts))
             if fill_hhmm < self.entry_start_hhmm or fill_hhmm > self.entry_cutoff_hhmm:
@@ -961,64 +1267,119 @@ class BacktestContext(IndicatorMixin):
                     ),
                 )
                 return
-        cost = fill_px * qty
+        fill_px = float(raw_px) if settlement else self._adverse_price(action, float(raw_px))
+        charges = self._charges(action, fill_px, qty)
         key = (exchange, symbol)
+        prev = self.net.get(key, 0)
+        avg = self.avg_entry.get(key, fill_px)
+        opened = dict(self.open_trade or {})
+        if opened.get("symbol") != symbol:
+            opened = {}
+        entry_charges_total = float(opened.get("entry_charges") or 0.0)
+
+        closing = 0
+        gross_pnl = 0.0
+        if prev > 0 and action == "SELL":
+            closing = min(qty, prev)
+            gross_pnl = (fill_px - avg) * closing
+        elif prev < 0 and action == "BUY":
+            closing = min(qty, -prev)
+            gross_pnl = (avg - fill_px) * closing
+
         if action == "BUY":
+            cost = fill_px * qty + charges
             if self.cash + 1e-9 < cost:
                 self._skip(
                     "insufficient_cash",
-                    f"BUY {qty} {symbol} @ {fill_px:.2f} needs Rs {cost:.2f}, cash {self.cash:.2f}",
+                    f"BUY {qty} {symbol} @ {fill_px:.2f} needs Rs {cost:.2f} "
+                    f"(incl. charges Rs {charges:.2f}), cash {self.cash:.2f}",
                 )
                 return
             self.cash -= cost
-            prev = self.net.get(key, 0)
-            prev_avg = self.avg_entry.get(key, 0.0)
-            new_qty = prev + qty
-            self.avg_entry[key] = (
-                (prev_avg * prev + fill_px * qty) / new_qty if prev > 0 else fill_px
+            new_net = prev + qty
+        else:
+            self.cash += fill_px * qty - charges
+            new_net = prev - qty
+        self.total_charges = round(self.total_charges + charges, 2)
+        self.net[key] = new_net
+        self._record_fill(action, symbol, exchange, qty, fill_px, fill_ts,
+                          charges=charges, raw_price=float(raw_px))
+
+        alloc_entry_charges = 0.0
+        if closing:
+            alloc_entry_charges = (
+                entry_charges_total * closing / abs(prev) if prev else 0.0
             )
-            self.net[key] = new_qty
-            self.open_trade = {
-                "symbol": symbol, "exchange": exchange, "qty": new_qty,
-                "entry_price": self.avg_entry[key], "entry_ts": int(fill_ts),
-            }
-            self._record_fill(action, symbol, exchange, qty, fill_px, fill_ts)
-            self.log("fill BUY %s x%s @ %.2f (next %s open) cash=%.2f" % (
-                symbol, qty, fill_px, self.interval, self.cash,
+            alloc_exit_charges = charges * closing / qty
+            net_pnl = gross_pnl - alloc_entry_charges - alloc_exit_charges
+            entry_ts = opened.get("entry_ts") or int(fill_ts)
+            self.trades.append({
+                "symbol": symbol, "exchange": exchange, "qty": closing,
+                "entry_price": round(avg, 2), "exit_price": round(fill_px, 2),
+                "pnl": round(net_pnl, 2),
+                "gross_pnl": round(gross_pnl, 2),
+                "charges": round(alloc_entry_charges + alloc_exit_charges, 2),
+                "entry_charges": round(alloc_entry_charges, 2),
+                "exit_charges": round(alloc_exit_charges, 2),
+                "pnl_pct": round(
+                    (net_pnl / (avg * closing) * 100.0) if avg and closing else 0.0, 3,
+                ),
+                "entry_ts": entry_ts, "exit_ts": int(fill_ts),
+                "entry_ist": _utc_iso(float(entry_ts)),
+                "exit_ist": _utc_iso(float(fill_ts)),
+                "hold_minutes": round((int(fill_ts) - int(entry_ts)) / 60.0, 1),
+                "exit_reason": reason,
+            })
+            self.log("fill %s %s x%s @ %.2f  gross=%.2f charges=%.2f net=%.2f  cash=%.2f" % (
+                action, symbol, closing, fill_px, gross_pnl,
+                alloc_entry_charges + alloc_exit_charges, net_pnl, self.cash,
             ))
-            return
-        prev = self.net.get(key, 0)
-        sold = min(qty, abs(prev)) if prev else qty
-        avg = self.avg_entry.get(key, fill_px)
-        pnl = (fill_px - avg) * sold if prev >= 0 else (avg - fill_px) * sold
-        self.cash += fill_px * sold
-        self.net[key] = prev - sold if prev > 0 else prev + sold
-        self._record_fill(action, symbol, exchange, sold, fill_px, fill_ts)
-        opened = dict(self.open_trade or {})
-        entry_px = float(opened.get("entry_price") or avg)
-        hold_sec = int(fill_ts) - int(opened.get("entry_ts") or fill_ts)
-        if self.net.get(key, 0) == 0:
+
+        opening = qty - closing
+        if new_net == 0:
             self.avg_entry.pop(key, None)
             self.open_trade = None
-        elif self.open_trade is not None:
-            self.open_trade["qty"] = self.net[key]
-        self.trades.append({
-            "symbol": symbol, "exchange": exchange, "qty": sold,
-            "entry_price": round(entry_px, 2), "exit_price": round(fill_px, 2),
-            "pnl": round(pnl, 2),
-            "pnl_pct": round((pnl / (entry_px * sold) * 100.0) if entry_px and sold else 0.0, 3),
-            "entry_ts": opened.get("entry_ts"), "exit_ts": int(fill_ts),
-            "entry_ist": _utc_iso(float(opened.get("entry_ts") or fill_ts)),
-            "exit_ist": _utc_iso(float(fill_ts)),
-            "hold_minutes": round(hold_sec / 60.0, 1),
-            "exit_reason": reason,
-        })
-        self.log("fill SELL %s x%s @ %.2f  pnl=%.2f  cash=%.2f" % (
-            symbol, sold, fill_px, pnl, self.cash,
-        ))
+        elif opening == 0:
+            # Partial close; remainder keeps its avg/entry charges.
+            if self.open_trade is not None and opened:
+                self.open_trade["qty"] = new_net
+                self.open_trade["entry_charges"] = round(
+                    entry_charges_total - alloc_entry_charges, 2,
+                )
+        elif prev == 0 or closing == abs(prev):
+            # Fresh position (or a flip through zero).
+            self.avg_entry[key] = fill_px
+            self.open_trade = {
+                "symbol": symbol, "exchange": exchange, "qty": new_net,
+                "entry_price": fill_px, "entry_ts": int(fill_ts),
+                "entry_charges": round(charges * opening / qty, 2),
+            }
+            self.log("fill %s %s x%s @ %.2f (raw %.2f, charges Rs %.2f) cash=%.2f" % (
+                action, symbol, opening, fill_px, float(raw_px), charges, self.cash,
+            ))
+        else:
+            # Adding to an existing same-direction position.
+            new_avg = (avg * abs(prev) + fill_px * qty) / abs(new_net)
+            self.avg_entry[key] = new_avg
+            if self.open_trade is not None and opened:
+                self.open_trade["qty"] = new_net
+                self.open_trade["entry_price"] = new_avg
+                self.open_trade["entry_charges"] = round(
+                    entry_charges_total + charges, 2,
+                )
+            else:
+                self.open_trade = {
+                    "symbol": symbol, "exchange": exchange, "qty": new_net,
+                    "entry_price": new_avg, "entry_ts": int(fill_ts),
+                    "entry_charges": round(charges, 2),
+                }
+            self.log("fill %s %s x%s @ %.2f (raw %.2f, charges Rs %.2f) cash=%.2f" % (
+                action, symbol, qty, fill_px, float(raw_px), charges, self.cash,
+            ))
 
     def _record_fill(
-        self, action: str, symbol: str, exchange: str, qty: int, price: float, ts: float,
+        self, action: str, symbol: str, exchange: str, qty: int, price: float,
+        ts: float, charges: float = 0.0, raw_price: float | None = None,
     ) -> None:
         self.fills.append({
             "id": "%s-%s-%d" % (action, symbol, len(self.fills) + 1),
@@ -1029,6 +1390,8 @@ class BacktestContext(IndicatorMixin):
             "side": action,
             "quantity": int(qty),
             "fill_price": float(price),
+            "raw_price": float(raw_price) if raw_price is not None else float(price),
+            "charges": round(float(charges), 2),
             "timestamp": ts,
             "status": "complete",
         })
@@ -1069,9 +1432,10 @@ class BacktestContext(IndicatorMixin):
     def _last_close(
         self, symbol: str, exchange: str, interval: str, asof: float,
     ) -> Optional[float]:
+        """Close of the last bar fully closed by ``asof`` (no look-ahead)."""
         last = None
         for b in self.hub.bars(symbol, exchange, interval, self.range_start, self.range_end):
-            if b["open_ts"] < asof:
+            if _bar_closed_by(b, interval, asof):
                 last = b["close"]
             else:
                 break
@@ -1080,8 +1444,17 @@ class BacktestContext(IndicatorMixin):
     def _next_open_bar(
         self, symbol: str, exchange: str, after_ts: float,
     ) -> Optional[tuple[float, int]]:
+        """First bar open at/after ``after_ts`` in the same IST session.
+
+        A signal stamped at a bar close (= next bar's open) fills at that
+        next open. Fills never jump to the next session: an order placed
+        after the last bar of the day has no fill that day.
+        """
+        day = _ist_date(after_ts)
         for b in self.hub.bars(symbol, exchange, self.interval, self.range_start, self.range_end):
             if b["open_ts"] >= after_ts and b["open"] > 0:
+                if _ist_date(b["open_ts"]) != day:
+                    return None
                 return float(b["open"]), int(b["open_ts"])
         return None
 
@@ -1116,25 +1489,57 @@ def _methodology(
     entry_start_hhmm: int = 930,
     entry_cutoff_hhmm: int = 1430,
     square_off_hhmm: int = 1500,
+    params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
+    params = params or _backtest_params(None)
+    realistic = bool(params.get("realistic", True))
+    if realistic:
+        costs = (
+            "Net P&L. Each fill is moved adversely by "
+            f"{params['slippage_pts']} pt slippage + half of a "
+            f"{params['spread_pts']} pt spread (0.05 tick), and charges are "
+            "deducted from cash: brokerage Rs "
+            f"{params['brokerage_per_order']}/order, STT "
+            f"{params['stt_sell_pct']}% of sell premium, exchange "
+            f"{params['exchange_pct']}%, GST {params['gst_pct']}% on "
+            "brokerage+exchange+SEBI, stamp "
+            f"{params['stamp_buy_pct']}% buy side, SEBI {params['sebi_pct']}%. "
+            "Estimates — configurable via config['backtest']."
+        )
+    else:
+        costs = (
+            "Legacy gross mode (realistic=False): no brokerage, STT, GST, "
+            "spread, or slippage. Not comparable with realistic results."
+        )
     return {
         "interval": interval,
         "months": months,
         "starting_cash": starting_cash,
+        "realistic": realistic,
+        "cost_params": {k: params[k] for k in _COST_DEFAULTS},
         "fill": (
-            f"MARKET filled at the next {interval} open of the option. "
-            "No fill if that bar is missing. A stop-loss that passes price= "
-            "fills on the option bar that traded through the stop; if that "
-            "bar gaps through, the fill is the open (loss can exceed the stop)."
+            f"MARKET filled at the first {interval} open at/after the signal "
+            "timestamp, same session only — a signal on a bar close fills at "
+            "the next bar's open. No fill if that bar is missing (forced "
+            "flatten/expiry falls back to the last closed close). An explicit "
+            "price= (stop level) fills at that price moved adversely in "
+            "realistic mode; expiry settlement has no slippage/spread."
         ),
-        "signal": "The uploaded Strategy class is run as-is. A bar is actionable only after it closes.",
+        "signal": (
+            "The uploaded Strategy class is run as-is (same script as "
+            "paper/live). Replay ticks are stamped at the bar close with "
+            "ltp=close; spot index ticks are replayed alongside futures "
+            "ticks when spot history exists. A bar is actionable only "
+            "after it closes."
+        ),
         "oi": (
-            "Strikes are always strictly ITM for the expiry rank the script "
-            "requested (current_week = this Tuesday's weekly). ATM and OTM are "
-            "never selected. ctx.nearest_itm() takes the closest ITM strike with "
-            "a premium; ctx.highest_oi() takes the largest previous-session OI."
+            "ctx.nearest_itm()/ctx.highest_oi() are strictly ITM vs the "
+            "futures print (highest_oi uses previous-session OI); "
+            "ctx.atm() strikes ATM off the last closed spot close (futures "
+            "close if spot history is missing; basis recorded). "
+            "current_week = this Tuesday's weekly."
         ),
-        "costs": "Gross P&L. Brokerage, STT, exchange fees, GST, and extra slippage are not included.",
+        "costs": costs,
         "session": (
             f"No new entries before {_fmt_hhmm(entry_start_hhmm)} IST or after "
             f"{_fmt_hhmm(entry_cutoff_hhmm)} IST. Open lots are flattened at "
@@ -1146,7 +1551,24 @@ def _methodology(
             "monthly expiry only. Fill is the next open, else the last close, "
             "else intrinsic vs futures."
         ),
-        "look_ahead": "candles(), LTP, OI and fills never see a future bar.",
+        "look_ahead": (
+            "candles()/ltp()/bar_asof() expose only bars fully closed by "
+            "now_ts; fills never use a bar from before the signal close or "
+            "from a later session."
+        ),
+        "limits": [
+            "One tick per bar at the close: intrabar path is unknown; "
+            "SL-before-target (pessimistic) is the assumed ordering.",
+            "No partial fills, queue position, or depth; the whole qty "
+            "fills at one adverse price.",
+            "Historical lot-size changes are not modelled; the current "
+            "symbol-master lotsize (fallback NIFTY 65) is used throughout.",
+            "Short-option margin is not modelled; buys are cash-checked.",
+            "Strategy state resets at each monthly futures segment; open "
+            "lots are flattened at segment end.",
+            "Charge rates are estimates and may differ from the broker's "
+            "actual contract note.",
+        ],
     }
 
 
@@ -1192,6 +1614,10 @@ def _summarize(ctx: BacktestContext) -> dict[str, Any]:
         "skipped": len(ctx.skips),
         "skip_counts": skip_counts,
         "history_fetches": ctx.hub.fetches,
+        "realistic": bool(ctx.realistic),
+        "total_charges": round(ctx.total_charges, 2),
+        "gross_pnl_trades": round(sum(t.get("gross_pnl", t["pnl"]) for t in closed), 2),
+        "net_pnl_trades": round(sum(t["pnl"] for t in closed), 2),
     }
 
 
@@ -1219,6 +1645,7 @@ def run_backtest(
     entry_time: Optional[Any] = None,
     exit_time: Optional[Any] = None,
     on_progress: Optional[Any] = None,
+    backtest_config: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     def _progress(phase: str, pct: float) -> None:
         if on_progress is None:
@@ -1240,6 +1667,14 @@ def run_backtest(
         meta["entry_cutoff_hhmm"] = min(meta["entry_cutoff_hhmm"], exit_cfg)
     interval = meta["interval"]
     hist_interval = "D" if interval.lower() in ("d", "1d") else interval
+    # Realistic mode default ON; config["backtest"] or the explicit
+    # backtest_config kwarg (which wins) can tune/disable it.
+    merged_config = dict(config or {})
+    if isinstance(backtest_config, dict):
+        merged_config["backtest"] = {
+            **(merged_config.get("backtest") or {}), **backtest_config,
+        }
+    bt_params = _backtest_params(merged_config)
 
     today = datetime.now(IST).date()
     window_end = today
@@ -1304,6 +1739,7 @@ def run_backtest(
         entry_start_hhmm=meta["entry_start_hhmm"],
         entry_cutoff_hhmm=meta["entry_cutoff_hhmm"],
         square_off_hhmm=meta["square_off_hhmm"],
+        params=bt_params,
     )
     if not segments:
         _progress("No futures history in this window", 100)
@@ -1330,10 +1766,25 @@ def run_backtest(
             "methodology": method,
         }
 
+    # Spot index history (e.g. NIFTY/NSE_INDEX): replayed as spot ticks
+    # alongside futures ticks so spot-signal scripts (9-21 EMA) run the
+    # exact same logic as paper/live. Futures strategies ignore non-futures
+    # ticks after their (time-throttled) monitor checks. If spot history is
+    # unavailable, replay is futures-only, as before.
+    _progress(f"Loading {base} spot history…", 24)
+    spot_by_open: dict[int, dict[str, Any]] = {}
+    if base and (underlying_exchange or "").upper() != opt_exch:
+        for b in _session_bars(hub.bars(
+            base, underlying_exchange, hist_interval, warmup_start, window_end,
+        )):
+            spot_by_open[int(b["open_ts"])] = b
+
     acc_trades: list[dict[str, Any]] = []
     acc_skips: list[dict[str, Any]] = []
     acc_equity: list[dict[str, Any]] = []
     acc_logs: list[str] = []
+    acc_signal_events: list[dict[str, Any]] = []
+    acc_charges = 0.0
     cash = float(starting_cash)
     peak = float(starting_cash)
     max_dd = 0.0
@@ -1359,6 +1810,8 @@ def run_backtest(
             peak_equity=peak, max_dd=max_dd, max_dd_pct=max_dd_pct,
             trades=acc_trades, skips=acc_skips, equity=acc_equity,
             broker=broker, auth_token=auth_token, config=config,
+            signal_events=acc_signal_events, total_charges=acc_charges,
+            **bt_params,
             _listed_expiries=listed_expiries,
             entry_start_hhmm=meta["entry_start_hhmm"],
             entry_cutoff_hhmm=meta["entry_cutoff_hhmm"],
@@ -1384,15 +1837,27 @@ def run_backtest(
         minutes = python_market.interval_minutes(interval)
         nbar = max(len(bars), 1)
         for bi, bar in enumerate(bars):
-            ctx.now_ts = float(bar["open_ts"])
-            try:
-                instance.on_tick(ctx, {
-                    "symbol": seg["symbol"], "exchange": seg["exchange"],
-                    "ltp": bar["close"], "timestamp": bar["open_ts"],
+            # Tick at the bar CLOSE with ltp=close: now_ist() is the close
+            # time, so entry-window/square-off checks and fills (next open)
+            # line up with live. Spot tick first, then futures.
+            ctx.now_ts = float(bar["open_ts"] + minutes * 60)
+            spot_bar = spot_by_open.get(int(bar["open_ts"]))
+            ticks = []
+            if spot_bar is not None:
+                ticks.append({
+                    "symbol": base, "exchange": underlying_exchange,
+                    "ltp": spot_bar["close"], "timestamp": ctx.now_ts,
                 })
-            except Exception:
-                logger.exception("backtest on_tick failed")
-                ctx.log("on_tick raised — bar skipped")
+            ticks.append({
+                "symbol": seg["symbol"], "exchange": seg["exchange"],
+                "ltp": bar["close"], "timestamp": ctx.now_ts,
+            })
+            for tick in ticks:
+                try:
+                    instance.on_tick(ctx, tick)
+                except Exception:
+                    logger.exception("backtest on_tick failed")
+                    ctx.log("on_tick raised — bar skipped")
             bar_day = _ist_date(bar["open_ts"])
             session_end = (
                 bi + 1 >= len(bars)
@@ -1407,14 +1872,7 @@ def run_backtest(
                     f"Replaying {seg['symbol']} ({si + 1}/{len(segments)})  bar {bi + 1}/{len(bars)}",
                     25 + (70 * (si + (bi / nbar)) / nseg),
                 )
-        ctx.now_ts = float(bars[-1]["open_ts"] + minutes * 60)
-        try:
-            instance.on_tick(ctx, {
-                "symbol": seg["symbol"], "exchange": seg["exchange"],
-                "ltp": bars[-1]["close"], "timestamp": ctx.now_ts,
-            })
-        except Exception:
-            logger.exception("backtest sentinel tick failed")
+        # Last bar already ticked at its close; no sentinel duplicate tick.
         ctx.force_expiry_close("monthly expiry")
         try:
             instance.on_stop(ctx)
@@ -1422,6 +1880,7 @@ def run_backtest(
             logger.exception("backtest on_stop failed")
         ctx.flatten()
         cash, peak, max_dd, max_dd_pct = ctx.cash, ctx.peak_equity, ctx.max_dd, ctx.max_dd_pct
+        acc_charges = ctx.total_charges
         acc_logs.extend(ctx.logs)
         last_ctx = ctx
 
@@ -1446,6 +1905,8 @@ def run_backtest(
             for s in segments
         ],
         "summary": _summarize(last_ctx),
+        "spot_bars": len(spot_by_open),
+        "signal_events": acc_signal_events,
         "trades": last_ctx.trades,
         "skips": last_ctx.skips[-200:],
         "equity": _downsample_equity(last_ctx.equity),

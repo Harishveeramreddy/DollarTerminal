@@ -6,7 +6,8 @@ User code cannot import OpenBull modules. These helpers are exposed on
 * resolve the monthly futures contract
 * build closed candles (history + live ticks)
 * compute indicators (TA-Lib via ``talib_indicators``)
-* read the option chain and pick the highest-OI strictly ITM CE/PE
+* read the option chain and pick the highest-OI / nearest strictly ITM
+  CE/PE, or the ATM CE/PE (weekly by caller-chosen expiry rank)
 """
 
 from __future__ import annotations
@@ -197,7 +198,18 @@ def is_itm(option_type: str, strike: Any, spot: Any) -> bool:
     return False
 
 
-def _fetch_itm_chain(
+def _expiry_date_iso(resolved: Any) -> Optional[str]:
+    """Resolved expiry (``DD-MMM-YY`` or ``DDMMMYY``) as ISO ``YYYY-MM-DD``."""
+    raw = str(resolved or "").strip().upper()
+    for fmt in ("%d-%b-%y", "%d%b%y"):
+        try:
+            return datetime.strptime(raw, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _fetch_chain_rows(
     *,
     underlying: str,
     underlying_exchange: str,
@@ -209,7 +221,14 @@ def _fetch_itm_chain(
     config: Optional[dict[str, Any]],
     caller: str,
 ) -> Optional[tuple[list[dict[str, Any]], float, Any, int]]:
-    """Strictly-ITM legs of the requested expiry. Returns (rows, spot, atm, atm_oi)."""
+    """All quoted legs of one option type at the requested expiry rank.
+
+    Returns ``(rows, spot, atm, atm_oi)``. Each row carries ``moneyness``
+    (``ATM`` when its strike equals the chain ATM strike, ``ITM`` when
+    strictly in the money vs spot, else ``OTM``), the compact ``expiry``
+    (``DDMMMYY``), ISO ``expiry_date``, and ``bid``/``ask`` when the chain
+    leg provides them. Callers filter/select from these rows.
+    """
     if not auth_token or not broker:
         logger.warning("%s: broker auth missing", caller)
         return None
@@ -226,6 +245,7 @@ def _fetch_itm_chain(
     if not resolved:
         return None
     compact = resolved.replace("-", "").upper()
+    expiry_date = _expiry_date_iso(resolved)
     # Chain is ATM-centered; request both sides so the ITM wing is deep enough.
     width = max(15, min(int(strike_count or 40), 50))
     ok_c, chain_resp, _ = get_option_chain(
@@ -264,9 +284,13 @@ def _fetch_itm_chain(
             lot_i = 1
         if atm is not None and strike == atm:
             atm_oi = oi
-        if not is_itm(opt_type, strike, spot):
-            continue
-        rows.append({
+        if atm is not None and _as_float(strike) == _as_float(atm) and _as_float(atm) > 0:
+            moneyness = "ATM"
+        elif is_itm(opt_type, strike, spot):
+            moneyness = "ITM"
+        else:
+            moneyness = "OTM"
+        row: dict[str, Any] = {
             "symbol": leg["symbol"],
             "exchange": opt_exch,
             "option_type": opt_type,
@@ -275,11 +299,45 @@ def _fetch_itm_chain(
             "ltp": _usable_price(leg),
             "lotsize": lot_i,
             "expiry": compact,
+            "expiry_date": expiry_date,
             "atm_strike": atm,
             "spot": spot,
-            "moneyness": "ITM",
-        })
+            "moneyness": moneyness,
+        }
+        for key in ("bid", "ask"):
+            if key in leg:
+                row[key] = _as_float(leg.get(key))
+        rows.append(row)
     return rows, spot, atm, atm_oi
+
+
+def _fetch_itm_chain(
+    *,
+    underlying: str,
+    underlying_exchange: str,
+    option_type: str,
+    expiry_rank: str,
+    strike_count: int,
+    auth_token: Optional[str],
+    broker: Optional[str],
+    config: Optional[dict[str, Any]],
+    caller: str,
+) -> Optional[tuple[list[dict[str, Any]], float, Any, int]]:
+    """Strictly-ITM legs of the requested expiry. Returns (rows, spot, atm, atm_oi)."""
+    found = _fetch_chain_rows(
+        underlying=underlying, underlying_exchange=underlying_exchange,
+        option_type=option_type, expiry_rank=expiry_rank,
+        strike_count=strike_count, auth_token=auth_token,
+        broker=broker, config=config, caller=caller,
+    )
+    if found is None:
+        return None
+    rows, spot, atm, atm_oi = found
+    opt_type = (option_type or "CE").upper()
+    itm_rows = [r for r in rows if is_itm(opt_type, r.get("strike"), spot)]
+    for row in itm_rows:
+        row["moneyness"] = "ITM"
+    return itm_rows, spot, atm, atm_oi
 
 
 def fetch_highest_oi(
@@ -370,6 +428,67 @@ def fetch_nearest_itm(
     logger.info(
         "nearest_itm ITM %s %s strike=%s ltp=%s spot=%.2f (%d ITM quotes)",
         opt_type, best["symbol"], best.get("strike"), best.get("ltp"), spot, len(rows),
+    )
+    return best
+
+
+def fetch_atm(
+    *,
+    underlying: str,
+    underlying_exchange: str,
+    option_type: str,
+    expiry_rank: str,
+    strike_count: int,
+    auth_token: Optional[str],
+    broker: Optional[str],
+    config: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """ATM CE or PE at the requested expiry rank (e.g. ``current_week``).
+
+    ATM is the chain's ``atm_strike`` when present; otherwise the listed
+    strike nearest spot. Returns the same pick shape as the ITM helpers
+    plus ``expiry_date`` (ISO) and ``bid``/``ask`` when quoted, with
+    ``moneyness="ATM"`` and ``selection="atm"``. Returns ``None`` when the
+    chain is unavailable or the ATM leg has no usable price — a different
+    strike is never substituted for an unpriced ATM leg.
+    """
+    found = _fetch_chain_rows(
+        underlying=underlying, underlying_exchange=underlying_exchange,
+        option_type=option_type, expiry_rank=expiry_rank,
+        strike_count=strike_count, auth_token=auth_token,
+        broker=broker, config=config, caller="atm",
+    )
+    if found is None:
+        return None
+    rows, spot, atm, _ = found
+    opt_type = (option_type or "CE").upper()
+    if not rows:
+        logger.warning(
+            "atm: no %s legs in chain (spot=%.2f ATM=%s)", opt_type, spot, atm,
+        )
+        return None
+    atm_px = _as_float(atm)
+    if atm_px > 0:
+        candidates = [r for r in rows if _as_float(r.get("strike")) == atm_px]
+        best = candidates[0] if candidates else min(
+            rows, key=lambda r: abs(_as_float(r.get("strike")) - atm_px),
+        )
+    else:
+        best = min(rows, key=lambda r: abs(_as_float(r.get("strike")) - spot))
+    if _as_float(best.get("ltp")) <= 0:
+        logger.warning(
+            "atm: ATM %s %s strike=%s has no usable price (spot=%.2f ATM=%s)",
+            opt_type, best.get("symbol"), best.get("strike"), spot, atm,
+        )
+        return None
+    best["moneyness"] = "ATM"
+    best["selection"] = "atm"
+    best["chain_atm_strike"] = atm
+    best["atm_strike"] = best.get("strike")
+    logger.info(
+        "atm ATM %s %s strike=%s ltp=%s spot=%.2f expiry=%s (%s)",
+        opt_type, best["symbol"], best.get("strike"), best.get("ltp"),
+        spot, best.get("expiry"), best.get("expiry_date"),
     )
     return best
 

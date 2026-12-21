@@ -26,6 +26,8 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "cachetools>=5.5.0",
     "pandas>=2.2.0",
+    # Daily marked-chart PNGs for the 9-21 EMA strategy (backend/strategy/chart_921.py).
+    "matplotlib>=3.8",
     # opengreeks: Rust Black-76 (py_vollib-compatible signatures, NumPy-only dep)
     # powers option Greeks/IV. option_greeks_service falls back to a built-in
     # pure-math Black-76 if this is not installed, so it is effectively optional.

@@ -3,7 +3,8 @@ Event Bus — Lightweight in-process pub/sub for decoupling side-effects.
 
 Ported from OpenAlgo (`utils/event_bus.py`) — same shape, same guarantees:
 
-- Topic-based routing
+- Topic-based routing, incl. ``prefix.*`` wildcard subscriptions
+  (e.g. ``strategy.*`` for runtime-chosen signal kinds)
 - Thread-safe subscribe / unsubscribe / publish
 - Non-blocking publish: callbacks dispatch on a shared ThreadPoolExecutor
 - Error isolation: a crashing subscriber doesn't break siblings or the publisher
@@ -60,10 +61,30 @@ class EventBus:
                 pass
 
     def publish(self, event: Event) -> None:
-        """Publish an event to all subscribers of its topic. Non-blocking."""
+        """Publish an event to all subscribers of its topic. Non-blocking.
+
+        Exact-topic subscribers run first, then ``prefix.*`` wildcard
+        subscribers whose prefix matches (``strategy.*`` receives
+        ``strategy.ema921_trigger``) and ``*`` subscribers. A callback
+        registered both exactly and via wildcard is called only once.
+        """
         with self._lock:
             callbacks = list(self._subscribers.get(event.topic, []))
+            for pattern, subs in self._subscribers.items():
+                if pattern == event.topic or not subs:
+                    continue
+                if pattern == "*":
+                    callbacks.extend(subs)
+                elif pattern.endswith(".*"):
+                    prefix = pattern[:-1]  # keep trailing dot: "strategy."
+                    rest = event.topic[len(prefix):] if event.topic.startswith(prefix) else ""
+                    if rest and "." not in rest:
+                        callbacks.extend(subs)
+        seen: set[int] = set()
         for cb in callbacks:
+            if id(cb) in seen:
+                continue
+            seen.add(id(cb))
             self._executor.submit(self._safe_call, cb, event)
 
     def _safe_call(self, cb, event: Event) -> None:

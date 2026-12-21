@@ -40,8 +40,13 @@ def _session_factory() -> sessionmaker:
 
 
 def _kind_from_topic(topic: str) -> str:
-    """Topic ``strategy.leg_sl_hit`` → kind ``leg_sl_hit`` for the audit row."""
-    return topic.split(".", 1)[1] if "." in topic else topic
+    """Topic ``strategy.leg_sl_hit`` → kind ``leg_sl_hit`` for the audit row.
+
+    Capped at 40 chars to fit ``SmStrategyEvent.kind`` String(40) even
+    for runtime-chosen signal kinds.
+    """
+    kind = topic.split(".", 1)[1] if "." in topic else topic
+    return kind[:40]
 
 
 def persist_event(event: StrategyConfigEvent) -> None:

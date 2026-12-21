@@ -48,7 +48,15 @@ _STRATEGY_AUDIT_TOPICS: tuple[str, ...] = (
 
 
 def register_all() -> None:
-    """Register every subscriber on every relevant topic."""
+    """Register every subscriber on every relevant topic.
+
+    Besides the explicit topics above, both subscribers also listen on
+    the ``strategy.*`` wildcard so structured signal events with
+    runtime-chosen kinds (``ctx.signal_event("ema921_trigger", ...)``
+    → topic ``strategy.ema921_trigger``) are persisted and broadcast.
+    The bus de-duplicates callbacks, so known topics are not delivered
+    twice.
+    """
     for topic in _STRATEGY_AUDIT_TOPICS:
         bus.subscribe(
             topic,
@@ -60,7 +68,18 @@ def register_all() -> None:
             strategy_ws_subscriber.push_event,
             f"ws:{topic}",
         )
+    bus.subscribe(
+        "strategy.*",
+        strategy_audit_subscriber.persist_event,
+        "audit:strategy.*",
+    )
+    bus.subscribe(
+        "strategy.*",
+        strategy_ws_subscriber.push_event,
+        "ws:strategy.*",
+    )
     logger.info(
-        "EventBus: %d audit + %d ws-broadcast subscriptions registered",
+        "EventBus: %d audit + %d ws-broadcast subscriptions registered "
+        "(+ strategy.* wildcard for signal events)",
         len(_STRATEGY_AUDIT_TOPICS), len(_STRATEGY_AUDIT_TOPICS),
     )
